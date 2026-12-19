@@ -105,8 +105,10 @@ jobs:
       - name: rpmbuild
         run: |
           mkdir -p rpmbuild/BUILD rpmbuild/RPMS rpmbuild/SOURCES rpmbuild/SPECS rpmbuild/SRPMS
+          # ./rpmbuild исключён: иначе tar пишет архив внутрь читаемого
+          # дерева и падает с «file changed as we read it».
           tar czf rpmbuild/SOURCES/scanner-app-${VER}.tar.gz \
-            --exclude='./target' --exclude='./.git' \
+            --exclude='./target' --exclude='./.git' --exclude='./rpmbuild' \
             --transform "s,^\.,scanner-app-${VER}," .
           cp packaging/scanner-app.desktop packaging/scanner-app.svg rpmbuild/SOURCES/
           rpmbuild --define "_topdir ${PWD}/rpmbuild" -bb packaging/scanner-app.spec
