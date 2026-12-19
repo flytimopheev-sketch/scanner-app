@@ -56,11 +56,11 @@ Recommends:     xdg-email
 export CARGO_NET_OFFLINE=true
 
 # Шим совместимости glibc (packaging/glibc-compat.c):
-#   hypot@GLIBC_2.35 -> hypot@GLIBC_2.2.5 (--wrap),
+#   hypot -> самодостаточная реализация через --wrap (см. файл),
 #   pidfd_spawnp/pidfd_getpid -> заглушки ENOSYS (fallback в std).
 # Бинарники собираются с требованием glibc >= 2.34 (РЕД ОС 9 / EL9),
 # независимо от glibc, на котором собран сам rustc.
-gcc -c packaging/glibc-compat.c -o packaging/glibc-compat.o
+gcc -O2 -fno-math-errno -c packaging/glibc-compat.c -o packaging/glibc-compat.o
 export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=$PWD/packaging/glibc-compat.o -C link-arg=-Wl,--wrap=hypot"
 
 cargo build --release --offline
@@ -82,7 +82,7 @@ install -Dm 0644 %{SOURCE2} %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/
 %{_datadir}/icons/hicolor/scalable/apps/%{name}.svg
 
 %changelog
-* Fri Dec 19 2026 Scanner App Team <dev@example.local> - 0.3.5-1
+* Sat Dec 19 2026 Scanner App Team <dev@example.local> - 0.3.5-1
 - Реальные значения mode/source из возможностей драйвера: канонический
   «Color» у некоторых МФУ называется «24bit Color[Fast]», «ADF» —
   «Automatic Document Feeder»; scanimage/libsane получают точное значение
