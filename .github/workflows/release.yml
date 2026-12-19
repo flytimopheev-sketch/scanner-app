@@ -49,10 +49,16 @@ jobs:
           echo "RPM=$RPM" >> "$GITHUB_ENV"
       - name: Офлайн-архив (исходники + vendor, для закрытой сети)
         run: |
-          tar czf scanner-app-${VER}-offline.tar.gz \
+          # Архив пишем во временный каталог ВНЕ читаемого дерева: выходной
+          # файл в корне меняет mtime "." во время сканирования — tar падает
+          # с «file changed as we read it».
+          TMPD=$(mktemp -d)
+          tar czf "$TMPD/scanner-app-${VER}-offline.tar.gz" \
             --exclude='./target' --exclude='./.git' --exclude='./rpmbuild' \
             --exclude='./scanner-app-*.tar.gz' \
             --transform "s,^\.,scanner-app-${VER}," .
+          mv "$TMPD/scanner-app-${VER}-offline.tar.gz" .
+          rm -rf "$TMPD"
           sha256sum scanner-app-${VER}-offline.tar.gz > scanner-app-${VER}-offline.tar.gz.sha256
           sha256sum "$RPM" | tee "${RPM}.sha256" >/dev/null
       - uses: actions/upload-artifact@v4
