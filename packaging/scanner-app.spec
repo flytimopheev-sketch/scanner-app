@@ -63,6 +63,13 @@ export CARGO_NET_OFFLINE=true
 gcc -O2 -fno-math-errno -c packaging/glibc-compat.c -o packaging/glibc-compat.o
 export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=$PWD/packaging/glibc-compat.o -C link-arg=-Wl,--wrap=hypot"
 
+# pango в EL9 / РЕД ОС 9 — 1.48.7, а gtk4-rs 0.9 требует >= 1.50 (фича v4_6).
+# Отключаем проверку версии pango: в бинарники прямые ссылки на pango-символы
+# не попадают (nm -D: все вызовы pango идут через libgtk-4.so.1, которая на
+# EL9 сама собрана против pango 1.48). Проверено локальной release-сборкой.
+export SYSTEM_DEPS_pango_NO_PKG_CONFIG=1
+export SYSTEM_DEPS_pango_LIB=pango-1.0
+
 cargo build --release --offline
 
 %install

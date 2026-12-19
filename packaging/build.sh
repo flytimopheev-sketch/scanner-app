@@ -21,6 +21,14 @@ fi
 # и собрать с фичей: cargo build --features sane-ffi
 
 echo "==> cargo build --$PROFILE"
+
+# pango в EL9 / РЕД ОС 9 — 1.48.7, а gtk4-rs 0.9 требует >= 1.50 (фича v4_6).
+# Проверку версии отключаем: прямых ссылок на pango-символы в бинарниках нет
+# (все вызовы pango идут через libgtk-4.so.1). На системах с новым pango
+# (Debian/Fedora) это тоже безвредно.
+export SYSTEM_DEPS_pango_NO_PKG_CONFIG=1
+export SYSTEM_DEPS_pango_LIB=pango-1.0
+
 cargo build "--$PROFILE"
 
 BIN_DIR="target/$PROFILE"
