@@ -19,7 +19,9 @@ pub enum ScanEvent {
 }
 
 /// Запросы к воркеру.
-#[derive(Debug, Serialize, Deserialize)]
+/// Clone нужен GUI-клиенту: при смерти воркера запрос повторяется
+/// после ленивого перезапуска процесса.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     Ping,
@@ -110,6 +112,14 @@ pub fn run_scan_job(
 
         match backend.scan(&device, &options, &out_dir, &progress) {
             Ok(files) => {
+                // Сердцебиение перед пост-обработкой: обрезка страниц до
+                // формата на больших кадрах (A3/600 DPI) занимает десятки
+                // секунд — GUI не должен счесть задание зависшим.
+                let _ = tx.send(ScanEvent::PageProgress { page: 0, percent: -1.0 });
+                // Пост-обработка: если сканер вернул область больше выбранного
+                // формата (драйвер проигнорировал геометрию кадра), обрезаем
+                // страницу до формата. Гарантирует «выбрал A4 — получил A4».
+                let files = crop_pages_to_format(&files, &options);
                 let n = files.len() as u32;
                 let paths = files
                     .iter()
@@ -128,4 +138,170 @@ pub fn run_scan_job(
             }
         }
     })
+}
+
+/// Допуск к размеру: драйверы часто возвращают кадр на 1-2% больше/меньше
+/// заявленного формата (например, Letter-вместо-A4-миллиметров) — такой кадр
+/// пользовательским не считается «лишним» и не режется.
+const FORMAT_CROP_TOLERANCE: f32 = 1.04;
+
+/// Обрезка страниц до выбранного формата по фактическому DPI.
+///
+/// Якорь: планшет — левый верхний угол (документ кладут к метке стекла),
+/// податчик — центр окна (лист идёт по центру тракта).
+/// Страницы меньше формата (устройство не умеет больше) не увеличиваются.
+fn crop_pages_to_format(
+    files: &[std::path::PathBuf],
+    options: &crate::options::ScanOptions,
+) -> Vec<std::path::PathBuf> {
+    use crate::imageproc;
+    use crate::options::{PageFormat, ScanSource};
+
+    if options.format == PageFormat::Max || files.is_empty() {
+        return files.to_vec();
+    }
+    let dpi = options.resolution.max(1) as f32;
+    let (w_mm, h_mm) = options.format.size_mm();
+    let exp_w = (w_mm / 25.4 * dpi).round() as u32;
+    let exp_h = (h_mm / 25.4 * dpi).round() as u32;
+    if exp_w == 0 || exp_h == 0 {
+        return files.to_vec();
+    }
+    let anchor_top_left = options.source == ScanSource::Flatbed;
+
+    let mut out = Vec::with_capacity(files.len());
+    let mut cropped_any = false;
+    for path in files {
+        // Размер читаем из заголовка файла (дёшево): полный decode нужен
+        // только страницам, которые действительно придётся обрезать.
+        let dims = image::ImageReader::open(path)
+            .ok()
+            .and_then(|r| r.with_guessed_format().ok())
+            .and_then(|r| r.into_dimensions().ok());
+        let (w, h) = match dims {
+            Some(d) => d,
+            None => {
+                out.push(path.clone());
+                continue;
+            }
+        };
+        let oversized_w = w as f32 > exp_w as f32 * FORMAT_CROP_TOLERANCE;
+        let oversized_h = h as f32 > exp_h as f32 * FORMAT_CROP_TOLERANCE;
+        if !oversized_w && !oversized_h {
+            out.push(path.clone());
+            continue;
+        }
+        let Ok(img) = imageproc::load(path) else {
+            out.push(path.clone());
+            continue;
+        };
+        let cropped = imageproc::crop_to_px(img, exp_w, exp_h, anchor_top_left);
+        match imageproc::save(&cropped, path, 95) {
+            Ok(()) => {
+                cropped_any = true;
+                log::info!(
+                    "страница {}: {}x{} -> {}x{} (формат {})",
+                    path.display(),
+                    w,
+                    h,
+                    cropped.width(),
+                    cropped.height(),
+                    options.format.key()
+                );
+            }
+            Err(e) => log::warn!("не удалось обрезать {}: {e}", path.display()),
+        }
+        out.push(path.clone());
+    }
+    if cropped_any {
+        log::info!("выполнена подгонка страниц под формат {}", options.format.key());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Пост-обрезка: кадр «на всё стекло» ужимается до A4 при 300 DPI,
+    /// кадр точного размера не трогается, «Максимальный» не обрабатывается.
+    #[test]
+    fn crop_pages_to_format_cuts_oversized_pages() {
+        use crate::options::{PageFormat, ScanMode, ScanOptions, ScanSource};
+        let dir = std::env::temp_dir().join(format!("scan-crop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let opts = ScanOptions {
+            resolution: 300,
+            mode: ScanMode::Color,
+            source: ScanSource::Flatbed,
+            format: PageFormat::A4,
+        };
+        let exp_w = (210.0f32 / 25.4 * 300.0).round() as u32; // 2480
+        let exp_h = (297.0f32 / 25.4 * 300.0).round() as u32; // 3508
+
+        // Кадр больше A4 (например, всё стекло).
+        let big_path = dir.join("page-0001.tiff");
+        crate::imageproc::save(
+            &image::DynamicImage::new_rgb8(2600, 3700),
+            &big_path,
+            95,
+        )
+        .unwrap();
+        // Кадр точно A4.
+        let exact_path = dir.join("page-0002.tiff");
+        crate::imageproc::save(
+            &image::DynamicImage::new_rgb8(exp_w, exp_h),
+            &exact_path,
+            95,
+        )
+        .unwrap();
+
+        let out = crop_pages_to_format(&[big_path.clone(), exact_path.clone()], &opts);
+        assert_eq!(out.len(), 2);
+        let dims = image::ImageReader::open(&out[0])
+            .unwrap()
+            .into_dimensions()
+            .unwrap();
+        assert_eq!(dims, (exp_w, exp_h), "кадр со стекла должен стать A4");
+        let dims = image::ImageReader::open(&out[1])
+            .unwrap()
+            .into_dimensions()
+            .unwrap();
+        assert_eq!(dims, (exp_w, exp_h), "точный A4 не трогаем");
+
+        // «Максимальный» формат не режется. Файл пересоздаём: предыдущая
+        // проверка обрезала его на месте до A4.
+        crate::imageproc::save(
+            &image::DynamicImage::new_rgb8(2600, 3700),
+            &big_path,
+            95,
+        )
+        .unwrap();
+        let mut max_opts = opts;
+        max_opts.format = PageFormat::Max;
+        let out = crop_pages_to_format(&[big_path.clone()], &max_opts);
+        let dims = image::ImageReader::open(&out[0])
+            .unwrap()
+            .into_dimensions()
+            .unwrap();
+        assert_eq!(dims, (2600, 3700));
+
+        // Кадр меньше формата (устройство не умеет больше) не увеличивается.
+        let small_path = dir.join("page-0003.tiff");
+        crate::imageproc::save(
+            &image::DynamicImage::new_rgb8(1000, 1400),
+            &small_path,
+            95,
+        )
+        .unwrap();
+        let out = crop_pages_to_format(&[small_path.clone()], &opts);
+        let dims = image::ImageReader::open(&out[0])
+            .unwrap()
+            .into_dimensions()
+            .unwrap();
+        assert_eq!(dims, (1000, 1400));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

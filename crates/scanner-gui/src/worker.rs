@@ -1,9 +1,12 @@
 //! Клиент воркера: отдельный процесс scanner-worker, JSON-lines поверх
 //! stdin/stdout. Ответы доставляются в главный цикл GTK через async-channel.
 //!
-//! Воркер может погибнуть (падение libsane и т.п.) — тогда `request()`
-//! прозрачно перезапускает процесс и повторяет запрос: интерфейс не
-//! остаётся «мёртвым» до перезапуска приложения.
+//! Воркер может умереть в любой момент (сбой, OOM, kill): клиент это
+//! замечает (поток-читатель получает EOF), помечает процесс мёртвым и
+//! ЛЕНИВО перезапускает его по первому новому запросу. Приложение при
+//! этом не перезапускается и не зависает: каждый запрос либо доставлен
+//! (возвращён id), либо честно отклонён (возвращён None — вызывающая
+//! сторона обязана сбросить ожидания и показать ошибку).
 
 use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader, Write};
@@ -12,10 +15,14 @@ use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use scanner_core::scan_job::{Request, Response, WorkerRequest};
 use scanner_core::ScanEvent;
 use gtk4::glib;
+
+/// Минимальная пауза между перезапусками воркера (анти-шторм).
+const RESTART_COOLDOWN: Duration = Duration::from_secs(2);
 
 /// Сообщение от воркера в UI.
 #[derive(Debug, Clone)]
@@ -23,56 +30,109 @@ pub enum WorkerIn {
     Ok { id: u64, result: serde_json::Value },
     Err { id: u64, code: String, message: String },
     Event(ScanEvent),
-    /// Воркер завершился / не отвечает.
+    /// Воркер завершился / не отвечает / не смог запуститься.
     Dead(String),
 }
 
-struct WorkerConn {
+type OnMsg = Rc<dyn Fn(WorkerIn)>;
+
+/// Текущий экземпляр дочернего процесса. Пересоздаётся при перезапуске.
+/// Сам Child принадлежит потоку-читателю: на EOF он пожимает процесс
+/// (wait) и помечает клиента мёртвым.
+struct WorkerInner {
     req_tx: async_channel::Sender<(u64, Request)>,
-    /// Стал false, когда поток чтения обнаружил завершение воркера.
-    alive: Arc<AtomicBool>,
 }
 
 pub struct WorkerClient {
-    conn: RefCell<Option<WorkerConn>>,
-    on_msg: Rc<dyn Fn(WorkerIn)>,
     counter: Cell<u64>,
+    on_msg: OnMsg,
+    /// Жив ли текущий child. Читается из потока-читателя, поэтому atomic.
+    alive: Arc<AtomicBool>,
+    /// Канал запросов текущего экземпляра. None = воркер не запущен.
+    inner: RefCell<Option<WorkerInner>>,
+    /// Время последнего перезапуска (анти-шторм).
+    last_restart: Cell<Option<Instant>>,
 }
 
 impl WorkerClient {
     /// Запустить воркера и мост в главный цикл GTK.
+    /// Ошибка запуска воркера НЕ роняет приложение: она доставляется
+    /// в UI как WorkerIn::Dead с понятным сообщением, а повторные
+    /// запросы будут лениво перезапускать процесс.
     pub fn spawn(on_msg: impl Fn(WorkerIn) + 'static) -> anyhow::Result<Rc<Self>> {
         let client = Rc::new(Self {
-            conn: RefCell::new(None),
-            on_msg: Rc::new(on_msg),
             counter: Cell::new(0),
+            on_msg: Rc::new(on_msg),
+            alive: Arc::new(AtomicBool::new(false)),
+            inner: RefCell::new(None),
+            last_restart: Cell::new(None),
         });
-        client.start()?;
+        client.start_child();
         Ok(client)
     }
 
-    /// Запустить (или перезапустить) процесс воркера и его потоки.
-    fn start(&self) -> anyhow::Result<()> {
-        let (req_tx, req_rx) = async_channel::unbounded::<(u64, Request)>();
-        let (in_tx, in_rx) = async_channel::unbounded::<WorkerIn>();
-        let alive = Arc::new(AtomicBool::new(true));
-
-        // Путь к бинарнику воркера: рядом с GUI или в PATH.
-        let bin = std::env::current_exe()
+    /// Путь к бинарнику воркера: рядом с GUI или в PATH.
+    fn worker_bin() -> PathBuf {
+        std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.join("scanner-worker")))
             .filter(|p| p.exists())
-            .unwrap_or_else(|| PathBuf::from("scanner-worker"));
+            .unwrap_or_else(|| PathBuf::from("scanner-worker"))
+    }
 
-        let mut child: Child = Command::new(&bin)
-            .stdin(Stdio::piped())
+    /// Запустить дочерний процесс и его потоки. Вызывается при старте и
+    /// при каждом перезапуске. Ошибка старта доставляется в UI как Dead.
+    fn start_child(&self) {
+        let bin = Self::worker_bin();
+
+        // stderr воркера — в файл журнала (не в journalctl): из GUI его иначе
+        // не увидеть. Журнал усечётся при следующем запуске GUI.
+        let worker_log = scanner_core::config::logs_dir().join("worker.log");
+        let err_file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&worker_log)
+            .ok();
+
+        let mut cmd = Command::new(&bin);
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .env("RUST_LOG", "warn")
-            .spawn()
-            .map_err(|e| anyhow::anyhow!("не удалось запустить {bin:?}: {e}"))?;
+            .env("RUST_LOG", "warn");
+        if let Some(f) = err_file {
+            cmd.stderr(Stdio::from(f));
+        } else {
+            cmd.stderr(Stdio::null());
+        }
 
-        // Поток записи запросов.
+        let mut child: Child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!(
+                    "не удалось запустить воркера {bin:?}: {e}. / failed to spawn worker"
+                );
+                scanner_core::config::append_log(&msg);
+                self.alive.store(false, Ordering::SeqCst);
+                (self.on_msg)(WorkerIn::Dead(msg));
+                return;
+            }
+        };
+
+        let (req_tx, req_rx) = async_channel::unbounded::<(u64, Request)>();
+        let (in_tx, in_rx) = async_channel::unbounded::<WorkerIn>();
+
+        // Мост в главный цикл GTK: свой на каждый экземпляр процесса;
+        // завершается, когда поток-читатель роняет in_tx.
+        let on_msg = self.on_msg.clone();
+        glib::spawn_future_local(async move {
+            while let Ok(msg) = in_rx.recv().await {
+                on_msg(msg);
+            }
+        });
+
+        // Поток записи запросов. При смерти канала/потока stdin просто
+        // выходит; запросы после этого не доставляются (send вернёт Err),
+        // что для клиента означает «воркер мёртв» и ведёт к перезапуску.
         if let Some(mut stdin) = child.stdin.take() {
             std::thread::spawn(move || {
                 while let Ok((id, req)) = req_rx.recv_blocking() {
@@ -90,11 +150,13 @@ impl WorkerClient {
             });
         }
 
-        // Поток чтения ответов/событий.
-        if let Some(stdout) = child.stdout.take() {
-            let in_tx = in_tx.clone();
-            let alive = alive.clone();
+        // Поток чтения ответов/событий: EOF = воркер завершился. Здесь же
+        // пожинаем процесс (wait), чтобы не копить зомби.
+        {
+            let alive = self.alive.clone();
+            let err_tx = in_tx.clone();
             std::thread::spawn(move || {
+                let stdout = child.stdout.take().expect("stdout piped");
                 for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
                     let Ok(resp) = serde_json::from_str::<Response>(&line) else { continue };
                     let msg = match resp {
@@ -102,88 +164,72 @@ impl WorkerClient {
                         Response::Err { id, code, message } => WorkerIn::Err { id, code, message },
                         Response::Event { event } => WorkerIn::Event(event),
                     };
-                    if in_tx.send_blocking(msg).is_err() {
+                    if err_tx.send_blocking(msg).is_err() {
                         break;
                     }
                 }
-                let _ = child.wait();
                 alive.store(false, Ordering::SeqCst);
-                let _ = in_tx.send_blocking(WorkerIn::Dead("worker exited".into()));
+                let _ = child.wait();
+                let _ = err_tx.send_blocking(WorkerIn::Dead("worker exited".into()));
             });
-        } else {
-            alive.store(false, Ordering::SeqCst);
-            let _ = child.wait();
         }
 
-        // Мост в главный цикл GTK.
-        let on_msg = self.on_msg.clone();
-        glib::spawn_future_local(async move {
-            while let Ok(msg) = in_rx.recv().await {
-                on_msg(msg);
-            }
-        });
-
-        *self.conn.borrow_mut() = Some(WorkerConn { req_tx, alive });
-        Ok(())
+        self.alive.store(true, Ordering::SeqCst);
+        *self.inner.borrow_mut() = Some(WorkerInner { req_tx });
     }
 
-    fn next_id(&self) -> u64 {
-        let id = self.counter.get() + 1;
-        self.counter.set(id);
-        id
-    }
-
-    /// Воркер жив?
+    /// Жив ли воркер.
     pub fn is_alive(&self) -> bool {
-        self.conn
-            .borrow()
-            .as_ref()
-            .map(|c| c.alive.load(Ordering::SeqCst))
-            .unwrap_or(false)
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    /// Перезапустить воркер (если он мёртв и cooldown истёк).
+    /// Возвращает true, если после вызова воркер жив.
+    pub fn respawn(&self) -> bool {
+        if self.is_alive() {
+            return true;
+        }
+        if let Some(t) = self.last_restart.get() {
+            if t.elapsed() < RESTART_COOLDOWN {
+                return false;
+            }
+        }
+        self.last_restart.set(Some(Instant::now()));
+
+        // Роняем старый канал запросов (writer-поток прежнего экземпляра
+        // завершится); сам прежний процесс уже пожат его потоком-читателем.
+        *self.inner.borrow_mut() = None;
+        self.start_child();
+        self.is_alive()
     }
 
     /// Отправить запрос, вернув id для сопоставления ответа. Если воркер
-    /// завершился — прозрачно перезапускаем его и повторяем запрос.
-    pub fn request(&self, req: Request) -> u64 {
-        let id = self.next_id();
+    /// мёртв — лениво перезапускаем его и повторяем отправку. Если
+    /// доставить не удалось (воркер не стартует) — возвращаем None:
+    /// вызывающая сторона обязана сбросить ожидание и сообщить об ошибке,
+    /// иначе интерфейс «зависнет» в состоянии ожидания навсегда.
+    pub fn request(&self, req: Request) -> Option<u64> {
+        let id = self.counter.get() + 1;
+        self.counter.set(id);
 
-        // Мёртвый (или ещё не запущенный) воркер перезапускаем ДО отправки:
-        // так `req` перемещается ровно один раз.
-        let need_restart = {
-            let conn = self.conn.borrow();
-            match conn.as_ref() {
-                Some(c) => !c.alive.load(Ordering::SeqCst),
-                None => true,
-            }
-        };
-        if need_restart && self.start().is_err() {
-            (self.on_msg)(WorkerIn::Err {
-                id: 0,
-                code: "spawn".into(),
-                message: "не удалось перезапустить scanner-worker".into(),
-            });
-            return id;
+        if !self.is_alive() {
+            self.respawn();
         }
-
-        let mut send_failed = false;
-        {
-            let conn = self.conn.borrow();
-            match conn.as_ref() {
-                Some(c) => {
-                    if c.req_tx.send_blocking((id, req)).is_err() {
-                        // Канал закрыт: воркер умер между проверкой и отправкой.
-                        c.alive.store(false, Ordering::SeqCst);
-                        send_failed = true;
-                    }
-                }
-                None => send_failed = true,
+        if let Some(inner) = self.inner.borrow().as_ref() {
+            if inner.req_tx.send_blocking((id, req.clone())).is_ok() {
+                return Some(id);
             }
         }
-        if send_failed {
-            // Сообщаем UI: ответа по этому id не будет, воркер перезапустится
-            // при следующем действии пользователя.
-            (self.on_msg)(WorkerIn::Dead("канал воркера закрыт".into()));
+
+        // Канал сломан (writer-поток вышел при смерти воркера) — форс-перезапуск.
+        self.alive.store(false, Ordering::SeqCst);
+        if !self.respawn() {
+            return None;
         }
-        id
+        let inner = self.inner.borrow();
+        match inner.as_ref() {
+            Some(w) if w.req_tx.send_blocking((id, req)).is_ok() => Some(id),
+            _ => None,
+        }
     }
 }

@@ -126,6 +126,19 @@ async fn run_sequence(ctx: Ctx, dir: PathBuf) {
     wait(11000).await;
     shot("04-gallery.png", &win);
 
+    // 4b. Мультивыбор: выделяем страницы 2 и 3 (Ctrl+щелчок) — панель
+    // «Выделено: N» с действиями над выбранными.
+    {
+        use std::collections::HashSet;
+        ctx.state.borrow_mut().multi_sel = HashSet::from([1, 2]);
+    }
+    crate::app::rebuild_gallery(&ctx);
+    wait(1800).await;
+    shot("04b-selection.png", &win);
+    // Снять выделение, чтобы не влиять на остальные кадры.
+    act("sel-clear", None);
+    wait(600).await;
+
     // 5. Предпросмотр выбранной страницы (рендер в debug небыстрый).
     wait(500).await;
     act("preview", None);

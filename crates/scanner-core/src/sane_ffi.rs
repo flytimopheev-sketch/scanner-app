@@ -272,6 +272,36 @@ impl SaneFfiBackend {
         Ok(())
     }
 
+    /// Реальное значение строковой опции драйвера: первый элемент списка
+    /// ограничений, удовлетворяющий предикату (канонический «Color» у
+    /// устройства может называться «24bit Color[Fast]»).
+    fn pick_option_value(
+        &self,
+        handle: SANE_Handle,
+        opt: &str,
+        matches: &dyn Fn(&str) -> bool,
+    ) -> Option<String> {
+        let idx = self.find_option(handle, opt).ok()??;
+        unsafe {
+            let mut d: *const SANE_Option_Descriptor = std::ptr::null();
+            if sane_get_option_descriptor(handle, idx, &mut d) != SANE_STATUS_GOOD || d.is_null() {
+                return None;
+            }
+            if (*d).constraint_type != SANE_CONSTRAINT_STRING_LIST || (*d).constraint.is_null() {
+                return None;
+            }
+            let mut k = 0;
+            loop {
+                let p = *((*d).constraint as *const SANE_String_Const).add(k);
+                let s = sane_str(p)?;
+                if matches(&s) {
+                    return Some(s);
+                }
+                k += 1;
+            }
+        }
+    }
+
     /// Чтение одного кадра (страницы).
     fn read_frame(&self, handle: SANE_Handle, cancel: &AtomicBool) -> Result<Option<image::DynamicImage>> {
         unsafe {
@@ -431,7 +461,10 @@ impl ScannerBackend for SaneFfiBackend {
                                     match sane_str(p) {
                                         Some(s) => {
                                             if let Some(m) = map_mode(&s) {
-                                                caps.modes.push(m);
+                                                if !caps.modes.contains(&m) {
+                                                    caps.modes.push(m);
+                                                    caps.mode_names.push(s.clone());
+                                                }
                                             }
                                             k += 1;
                                         }
@@ -448,7 +481,10 @@ impl ScannerBackend for SaneFfiBackend {
                                     match sane_str(p) {
                                         Some(s) => {
                                             if let Some(src) = crate::options::ScanSource::from_scanimage_name(&s) {
-                                                caps.sources.push(src);
+                                                if !caps.sources.contains(&src) {
+                                                    caps.sources.push(src);
+                                                    caps.source_names.push(s.clone());
+                                                }
                                             }
                                             k += 1;
                                         }
@@ -502,11 +538,21 @@ impl ScannerBackend for SaneFfiBackend {
             if set_res.is_err() {
                 log::warn!("resolution not set: {set_res:?}");
             }
-            if let Err(e) = self.set_string_option(handle, "mode", options.mode.scanimage_name()) {
+            // Реальные значения драйвера: «24bit Color» вместо «Color» и т.п.
+            let mode_val = self
+                .pick_option_value(handle, "mode", &|s| map_mode(s) == Some(options.mode))
+                .unwrap_or_else(|| options.mode.scanimage_name().to_string());
+            if let Err(e) = self.set_string_option(handle, "mode", &mode_val) {
                 log::warn!("mode not set: {e}");
             }
             if let Some(src) = options.source.scanimage_name() {
-                if let Err(e) = self.set_string_option(handle, "source", src) {
+                let want = options.source;
+                let src_val = self
+                    .pick_option_value(handle, "source", &|s| {
+                        crate::options::ScanSource::from_scanimage_name(s) == Some(want)
+                    })
+                    .unwrap_or_else(|| src.to_string());
+                if let Err(e) = self.set_string_option(handle, "source", &src_val) {
                     log::warn!("source not set: {e}");
                 }
             }
@@ -573,10 +619,10 @@ impl ScannerBackend for SaneFfiBackend {
 
     fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
-        // sane_cancel безопасно вызывать из другого потока (спецификация SANE).
-        // ВАЖНО: не берём глобальный SANE_LOCK — если операция «зависла»,
-        // удерживая замок, Cancel на нём бы заблокировался навсегда.
-        // read_frame дополнительно проверяет флаг в цикле чтения.
+        // sane_cancel безопасно вызывать из другого потока (спецификация SANE)
+        let _g = lock();
+        // Отменяем открытые дескрипторы через глобальный сброс невозможен,
+        // поэтому read_frame дополнительно проверяет флаг в цикле чтения.
     }
 
     fn test_ip(&self, address: &str, protocol: &str) -> Result<TestResult> {

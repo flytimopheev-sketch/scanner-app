@@ -1,4 +1,15 @@
-/target
+# Артефакты сборки
+/target/
+rpmbuild/
 
+# Vendored-зависимости: 228 МБ, в git не хранятся.
+# CI (ci.yml) вендорит их сам; офлайн-архив scanner-app-*-offline.tar.gz
+# содержит vendor/ и .cargo/config.toml.
+/vendor/
+/.cargo/config.toml
+
+# Локальные артефакты
 *.rpm
+*.tar.gz
 out/
+screenshots-output/

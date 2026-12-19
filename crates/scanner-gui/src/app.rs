@@ -43,6 +43,9 @@ pub struct Ui {
     pub btn_export: gtk::MenuButton,
     pub btn_import: gtk::Button,
     pub page_bar: gtk::Box,
+    /// Панель операций над выделенными страницами (мультивыбор).
+    pub sel_bar: gtk::Box,
+    pub sel_label: gtk::Label,
     pub dd_source: gtk::DropDown,
     pub dd_dpi: gtk::DropDown,
     pub dd_mode: gtk::DropDown,
@@ -52,12 +55,19 @@ pub struct Ui {
     pub sw_duplex: adw::SwitchRow,
     /// Пропускать пустые страницы.
     pub sw_blank: adw::SwitchRow,
+    /// Авто-выравнивание перекоса новых страниц.
+    pub sw_deskew: adw::SwitchRow,
+    /// Авто-разворот чётных страниц (дуплекс).
+    pub sw_flip_even: adw::SwitchRow,
     /// Кэш эскизов: путь -> текстура.
     pub thumbs: RefCell<HashMap<String, gtk::gdk::Texture>>,
+    /// Эскизы в процессе рендера (пути кэша): защита от дублей заданий
+    /// при перестройке галереи на каждой отсканированной странице.
+    pub thumbs_pending: RefCell<std::collections::HashSet<String>>,
     /// Picture каждой плитки (для обновления эскизов).
     pub pics: RefCell<Vec<gtk::Picture>>,
     /// Плитки (для подсветки выбранной).
-    pub tiles: RefCell<Vec<gtk::Box>>,
+    pub tiles: RefCell<Vec<gtk::Overlay>>,
     /// Подавление обработчиков при программной установке значений.
     pub suppress: Cell<bool>,
     /// Открытый диалог добавления устройства.
@@ -66,7 +76,10 @@ pub struct Ui {
 
 pub enum Pending {
     Devices,
-    Capabilities,
+    /// Запрос возможностей; хранит имя устройства, чтобы отбрасывать
+    /// устаревшие ответы (пользователь мог сменить устройство, пока
+    /// запрос висел в очереди/в сети).
+    Capabilities(String),
     TestIp(Rc<AddDeviceUi>),
     /// Предпросмотр планшета в низком разрешении.
     Preview,
@@ -79,8 +92,14 @@ pub enum UiMsg {
     ExportErr(String),
     /// Результаты авто-фикса: (индекс, угол, рамка обрезки).
     AutoFixed(Vec<(usize, f32, Option<CropRect>)>),
+    /// Авто-выравнивание новой страницы готово (индекс стабильный по пути).
+    Deskewed { idx: usize, path: PathBuf, angle: f32 },
+    /// Ручное выравнивание списка страниц: (индекс, угол).
+    DeskewFixed(Vec<(usize, f32)>),
     /// Проверка новой страницы на пустоту завершена.
     PageChecked { page: u32, path: PathBuf, blank: bool },
+    /// Поиск пустых страниц завершён: удалены эти индексы.
+    PurgedBlanks(Vec<usize>),
     /// PDF подписан внешним инструментом (ГОСТ).
     Signed(String),
 }
@@ -89,6 +108,27 @@ pub struct AppCtx {
     pub state: SharedState,
     pub worker: Rc<WorkerClient>,
     pub pending: Rc<RefCell<HashMap<u64, Pending>>>,
+    /// Устройства, по которым Capabilities-запрос ещё в пути:
+    /// имя -> (id запроса, момент отправки). Защита от накопления
+    /// очереди при быстрых переключениях; момент отправки позволяет
+    /// снять «протухший» запрос, на который ответ никогда не придёт
+    /// (иначе перевыбор устройства молча пропускался — интерфейс
+    /// навсегда оставался в состоянии «Проверка сканера…»).
+    pub caps_pending: Rc<RefCell<HashMap<String, (u64, std::time::Instant)>>>,
+    /// Когда последний раз показывали тост о смерти воркера (анти-спам).
+    pub last_dead_toast: Cell<Option<std::time::Instant>>,
+    /// Момент последнего события сканирования (любого). По нему сторож
+    /// определяет, что задание перестало отвечать, и отменяет его —
+    /// без этого зависший скан навсегда блокировал интерфейс («шестерёнка
+    /// крутится», все контролы нечувствительны).
+    pub last_scan_event: Cell<std::time::Instant>,
+    /// Когда отправляли автоматическую отмену зависшего задания.
+    pub auto_cancel_sent: Cell<Option<std::time::Instant>>,
+    /// Момент запуска предпросмотра планшета (для сторожа).
+    pub preview_started: Cell<Option<std::time::Instant>>,
+    /// Файлы, для которых идёт фоновая проверка на пустоту (PageDone/Finished
+    /// уже случились, страница ещё не добавлена) — защита от дублей в reconcile.
+    pub pending_blank: RefCell<std::collections::HashSet<PathBuf>>,
     pub ui: Rc<Ui>,
     pub ui_msg_tx: async_channel::Sender<UiMsg>,
 }
@@ -110,6 +150,10 @@ pub fn run(app: &adw::Application) -> anyhow::Result<()> {
     // Иконки, которых нет в системной теме, регистрируются первым делом —
     // до создания виджетов.
     crate::icons::register();
+
+    // Чистим старые временные сканы (>24 ч): job/preview/send/cli/edit.
+    // Порог по времени не трогает файлы возможного второго экземпляра.
+    scanner_core::config::cleanup_tmp(std::time::Duration::from_secs(24 * 3600));
 
     let state = Rc::new(RefCell::new(crate::state::AppState::load()));
 
@@ -147,6 +191,8 @@ pub fn run(app: &adw::Application) -> anyhow::Result<()> {
     }
 
     let pending: Rc<RefCell<HashMap<u64, Pending>>> = Rc::new(RefCell::new(HashMap::new()));
+    let caps_pending: Rc<RefCell<HashMap<String, (u64, std::time::Instant)>>> =
+        Rc::new(RefCell::new(HashMap::new()));
 
     // Воркер (контекст замыкается позже, см. ctx_holder).
     let ctx_holder: Rc<RefCell<Option<Ctx>>> = Rc::new(RefCell::new(None));
@@ -163,6 +209,12 @@ pub fn run(app: &adw::Application) -> anyhow::Result<()> {
         state,
         worker,
         pending,
+        caps_pending,
+        last_dead_toast: Cell::new(None),
+        last_scan_event: Cell::new(std::time::Instant::now()),
+        auto_cancel_sent: Cell::new(None),
+        preview_started: Cell::new(None),
+        pending_blank: RefCell::new(std::collections::HashSet::new()),
         ui: ui.clone(),
         ui_msg_tx,
     });
@@ -170,6 +222,8 @@ pub fn run(app: &adw::Application) -> anyhow::Result<()> {
 
     install_actions(&ctx);
     startup_state(&ctx);
+    install_watchdog(&ctx);
+    setup_smoke_instrumentation(&ctx);
 
     // Доставка сообщений фоновых потоков (эскизы, экспорт, авто-фикс).
     {
@@ -194,12 +248,192 @@ pub fn run(app: &adw::Application) -> anyhow::Result<()> {
     // Показать главное окно (иначе окно создаётся, но не отображается).
     window.present();
 
+    // Закрытие окна: корректно глушим воркера (fire-and-forget), чтобы
+    // не оставлять висеть процесс сканирования. Главный поток НЕ ждём:
+    // процесс завершится сам, воркер получит EOF по stdin.
+    {
+        let ctx = ctx.clone();
+        window.connect_close_request(move |_w| {
+            if ctx.state.borrow().scanning {
+                let _ = ctx.worker.request(Request::Cancel);
+            }
+            let _ = ctx.worker.request(Request::Shutdown);
+            glib::Propagation::Proceed
+        });
+    }
+
     // Режим снимков интерфейса (SCANNER_SHOTS=<каталог>) — no-op в обычной работе.
     crate::shots::maybe_run(&ctx);
 
     // Периодическая проверка переполнения кэша эскизов не требуется:
     // размер кэша ограничен числом страниц документа.
     Ok(())
+}
+
+/// Инструментация smoke-теста зависаний (scripts/gui_freeze_smoke.sh) —
+/// no-op в обычной работе: включается только переменными окружения.
+/// * SCANNER_LIVENESS_FILE — раз в 500 мс метка времени в файл: по паузам
+///   в записях видно, блокировался ли главный цикл (зависание = записи
+///   прекратились или идут с большими паузами).
+/// * SCANNER_SELFTEST=1 — автомат, реплика бага РЕД ОС «переключение
+///   сканеров»: через 2 с выбирается второе устройство (недоступное —
+///   проба Capabilities висит), через 7 с возврат на первое, через 12 с
+///   окно закрывается. Если главный цикл всё время жив и процесс вышел
+///   с кодом 0 — зависания нет.
+fn setup_smoke_instrumentation(ctx: &Ctx) {
+    if let Some(path) = std::env::var_os("SCANNER_LIVENESS_FILE") {
+        let path = std::path::PathBuf::from(path);
+        glib::timeout_add_local(std::time::Duration::from_millis(500), move || {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+                let _ = writeln!(f, "{ts}");
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+    if std::env::var_os("SCANNER_SELFTEST").is_some_and(|v| v == "1") {
+        scanner_core::config::append_log("selftest: start");
+        for (ms, pos) in [(2000u64, 1usize), (7000, 0usize)] {
+            let ctx = ctx.clone();
+            glib::timeout_add_local(std::time::Duration::from_millis(ms), move || {
+                scanner_core::config::append_log(&format!("selftest: select pos={pos}"));
+                ctx.ui.device_combo.set_selected(pos as u32);
+                glib::ControlFlow::Break
+            });
+        }
+        let ctx = ctx.clone();
+        glib::timeout_add_local(std::time::Duration::from_secs(12), move || {
+            scanner_core::config::append_log("selftest: close window");
+            ctx.ui.window.close();
+            glib::ControlFlow::Break
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Сторож интерфейса
+
+/// Сторож: таймер раз в 5 секунд закрывает пути «вечного ожидания»,
+/// которые пользователь воспринимает как зависание программы:
+/// * устройство навсегда «Проверка сканера…», если ответ capabilities
+///   потерялся (воркер перезапустился, op_lock занят зависшим сканом);
+/// * зависший скан навсегда держал все контролы нечувствительными и крутил
+///   «шестерёнку» — автоматическая отмена не отправлялась сама;
+/// * потерянный ответ предпросмотра навсегда оставлял previewing=true.
+const WATCHDOG_TICK: std::time::Duration = std::time::Duration::from_secs(5);
+/// Сколько ждать ответа capabilities, прежде чем пометить устройство недоступным.
+const CAPS_EXPIRE: std::time::Duration = std::time::Duration::from_secs(45);
+/// Сколько ждать любых событий сканирования, прежде чем отменить задание.
+/// Воркер шлёт сердцебиение каждые 10 с, поэтому пауза дольше 4 минут
+/// означает реальную потерю задания, а не медленный планшет.
+const SCAN_STALL: std::time::Duration = std::time::Duration::from_secs(240);
+/// Сколько ждать после авто-отмены, прежде чем принудительно разблокировать UI.
+const SCAN_FORCE_RELEASE: std::time::Duration = std::time::Duration::from_secs(90);
+/// Сколько ждать ответ предпросмотра.
+const PREVIEW_EXPIRE: std::time::Duration = std::time::Duration::from_secs(90);
+
+fn install_watchdog(ctx: &Ctx) {
+    let ctx = ctx.clone();
+    glib::timeout_add_local(WATCHDOG_TICK, move || {
+        // 1. Протухшие запросы capabilities: устройство честно помечаем
+        //    недоступным вместо вечной «Проверки сканера…». Ответ, который
+        //   всё же придёт позже, всё равно будет обработан (запись в
+        //   ctx.pending сохранена).
+        let expired: Vec<String> = {
+            let mut map = ctx.caps_pending.borrow_mut();
+            let names: Vec<String> = map
+                .iter()
+                .filter(|(_, (_, sent))| sent.elapsed() >= CAPS_EXPIRE)
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in &names {
+                map.remove(name);
+            }
+            names
+        };
+        for name in expired {
+            log::warn!(
+                "capabilities не ответили за {} с — {name} помечен недоступным",
+                CAPS_EXPIRE.as_secs()
+            );
+            scanner_core::config::append_log(&format!(
+                "scanner: {name} не ответил на запрос возможностей за {} с",
+                CAPS_EXPIRE.as_secs()
+            ));
+            set_device_status(&ctx, &name, crate::state::DevStatus::Down);
+            let is_current = ctx
+                .state
+                .borrow()
+                .device
+                .as_ref()
+                .map(|d| d.device_name == name)
+                .unwrap_or(false);
+            if is_current {
+                set_status(&ctx, &t(ctx.state.borrow().lang, "device.unreachable"), true);
+            }
+        }
+
+        // 2. Зависшее задание: сначала мягкая отмена, затем принудительное
+        //    снятие блокировки интерфейса (поздние события безопасны:
+        //    обработчики идемпотентны).
+        let scanning = ctx.state.borrow().scanning;
+        if scanning {
+            let stalled = ctx.last_scan_event.get().elapsed() >= SCAN_STALL;
+            match ctx.auto_cancel_sent.get() {
+                None if stalled => {
+                    log::warn!(
+                        "событий сканирования нет {} с — отправляем отмену",
+                        SCAN_STALL.as_secs()
+                    );
+                    set_status(
+                        &ctx,
+                        &t(ctx.state.borrow().lang, "scan.stalled.cancel"),
+                        false,
+                    );
+                    let _ = ctx.worker.request(Request::Cancel);
+                    ctx.auto_cancel_sent.set(Some(std::time::Instant::now()));
+                }
+                Some(sent) if sent.elapsed() >= SCAN_FORCE_RELEASE => {
+                    log::warn!(
+                        "отмена не помогла за {} с — снимаем блокировку интерфейса",
+                        SCAN_FORCE_RELEASE.as_secs()
+                    );
+                    {
+                        let mut st = ctx.state.borrow_mut();
+                        st.scanning = false;
+                        st.duplex_pass = crate::state::DuplexPass::None;
+                    }
+                    set_scanning_ui(&ctx, false);
+                    rebuild_gallery(&ctx);
+                    set_status(&ctx, &t(ctx.state.borrow().lang, "scan.stalled"), true);
+                    scanner_core::config::append_log(
+                        "scan: задание не отвечало, интерфейс разблокирован сторожем",
+                    );
+                    ctx.auto_cancel_sent.set(None);
+                }
+                _ => {}
+            }
+        } else {
+            ctx.auto_cancel_sent.set(None);
+        }
+
+        // 3. Потерянный ответ предпросмотра.
+        if ctx.state.borrow().previewing {
+            let expired = ctx
+                .preview_started
+                .get()
+                .map(|t| t.elapsed() >= PREVIEW_EXPIRE)
+                .unwrap_or(false);
+            if expired {
+                ctx.state.borrow_mut().previewing = false;
+                ctx.preview_started.set(None);
+                toast(&ctx, &t(ctx.state.borrow().lang, "preview.failed"));
+            }
+        }
+
+        glib::ControlFlow::Continue
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -224,13 +458,13 @@ fn build_main_ui(window: &adw::ApplicationWindow, state: &SharedState) -> Rc<Ui>
     dev_state_icon.set_tooltip_text(Some(&t(lang, "device.status.unknown")));
     dev_state_icon.set_valign(gtk::Align::Center);
 
-    let btn_add = gtk::Button::from_icon_name("list-add-symbolic");
-    btn_add.set_tooltip_text(Some(&t(lang, "device.add")));
-    btn_add.set_action_name(Some("win.add-device"));
-
     let btn_refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
     btn_refresh.set_tooltip_text(Some(&t(lang, "device.refresh")));
     btn_refresh.set_action_name(Some("win.refresh-devices"));
+
+    let btn_add = gtk::Button::from_icon_name("list-add-symbolic");
+    btn_add.set_tooltip_text(Some(&t(lang, "device.add")));
+    btn_add.set_action_name(Some("win.add-device"));
 
     header.pack_start(&btn_refresh);
     header.pack_start(&device_combo);
@@ -290,6 +524,7 @@ fn build_main_ui(window: &adw::ApplicationWindow, state: &SharedState) -> Rc<Ui>
     let dd_mode = gtk::DropDown::from_strings(&[&t(lang, "opt.mode.color")]);
     let dd_format = gtk::DropDown::from_strings(&[
         &t(lang, "opt.format.a4"),
+        &t(lang, "opt.format.a3"),
         &t(lang, "opt.format.a5"),
         &t(lang, "opt.format.letter"),
         &t(lang, "opt.format.max"),
@@ -310,8 +545,16 @@ fn build_main_ui(window: &adw::ApplicationWindow, state: &SharedState) -> Rc<Ui>
     let sw_blank = adw::SwitchRow::new();
     sw_blank.set_title(&t(lang, "blank.row"));
     sw_blank.set_subtitle(&t(lang, "blank.row.subtitle"));
+    let sw_deskew = adw::SwitchRow::new();
+    sw_deskew.set_title(&t(lang, "process.deskew"));
+    sw_deskew.set_subtitle(&t(lang, "process.deskew.subtitle"));
+    let sw_flip_even = adw::SwitchRow::new();
+    sw_flip_even.set_title(&t(lang, "process.flip_even"));
+    sw_flip_even.set_subtitle(&t(lang, "process.flip_even.subtitle"));
     group_process.add(&sw_duplex);
     group_process.add(&sw_blank);
+    group_process.add(&sw_deskew);
+    group_process.add(&sw_flip_even);
     sidebar.append(&group_process);
 
     // --- Центральная область ---
@@ -412,9 +655,14 @@ fn build_main_ui(window: &adw::ApplicationWindow, state: &SharedState) -> Rc<Ui>
     let more_menu = gio::Menu::new();
     more_menu.append(Some(&t(lang, "action.rotate_all_left")), Some("win.rotate-all-left"));
     more_menu.append(Some(&t(lang, "action.rotate_all_right")), Some("win.rotate-all-right"));
+    more_menu.append(Some(&t(lang, "action.deskew_all")), Some("win.deskew-all"));
+    more_menu.append(Some(&t(lang, "action.flip_even")), Some("win.flip-even"));
     more_menu.append(Some(&t(lang, "action.enhance_all")), Some("win.enhance-all"));
     more_menu.append(Some(&t(lang, "action.autofix_all")), Some("win.autofix-all"));
     more_menu.append(Some(&t(lang, "action.clear_all")), Some("win.clear-all"));
+    more_menu.append(Some(&t(lang, "sel.all")), Some("win.sel-all"));
+    more_menu.append(Some(&t(lang, "sel.none")), Some("win.sel-clear"));
+    more_menu.append(Some(&t(lang, "blank.purge")), Some("win.purge-blank"));
     let btn_more = gtk::MenuButton::new();
     btn_more.set_icon_name("view-more-symbolic");
     btn_more.set_menu_model(Some(&more_menu));
@@ -422,6 +670,33 @@ fn build_main_ui(window: &adw::ApplicationWindow, state: &SharedState) -> Rc<Ui>
     btn_more.add_css_class("flat");
     page_bar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
     page_bar.append(&btn_more);
+
+    // --- Панель выделенных страниц (мультивыбор) ---
+    let sel_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    sel_bar.add_css_class("page-actions");
+    sel_bar.set_halign(gtk::Align::Center);
+    sel_bar.set_margin_top(4);
+    let sel_label = gtk::Label::new(None);
+    sel_label.add_css_class("sel-count");
+    sel_label.set_valign(gtk::Align::Center);
+    sel_bar.append(&sel_label);
+    let btn_sel_l = mk_icon_btn("object-rotate-left-symbolic", &t(lang, "sel.rotate_left"));
+    btn_sel_l.set_action_name(Some("win.sel-rotate-left"));
+    let btn_sel_r = mk_icon_btn("object-rotate-right-symbolic", &t(lang, "sel.rotate_right"));
+    btn_sel_r.set_action_name(Some("win.sel-rotate-right"));
+    let btn_sel_save = mk_icon_btn("document-save-symbolic", &t(lang, "sel.save"));
+    btn_sel_save.set_action_name(Some("win.sel-save"));
+    let btn_sel_del = mk_icon_btn("user-trash-symbolic", &t(lang, "sel.delete"));
+    btn_sel_del.add_css_class("destructive-action");
+    btn_sel_del.set_action_name(Some("win.sel-delete"));
+    let btn_sel_deskew = mk_icon_btn("image-auto-adjust-symbolic", &t(lang, "action.deskew_sel"));
+    btn_sel_deskew.set_action_name(Some("win.sel-deskew"));
+    sel_bar.append(&btn_sel_l);
+    sel_bar.append(&btn_sel_r);
+    sel_bar.append(&btn_sel_deskew);
+    sel_bar.append(&btn_sel_save);
+    sel_bar.append(&btn_sel_del);
+    sel_bar.set_visible(false);
 
     // --- Нижняя панель ---
     let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -455,6 +730,8 @@ fn build_main_ui(window: &adw::ApplicationWindow, state: &SharedState) -> Rc<Ui>
     btn_scan.add_css_class("suggested-action");
     btn_scan.add_css_class("pill");
     btn_scan.set_widget_name("scan-button");
+    // КЛЮЧЕВАЯ привязка: без action_name кнопка не нажимается вовсе
+    // (действие win.scan зарегистрировано в install_actions).
     btn_scan.set_action_name(Some("win.scan"));
 
     let btn_cancel = gtk::Button::with_label(&t(lang, "action.cancel"));
@@ -506,6 +783,7 @@ fn build_main_ui(window: &adw::ApplicationWindow, state: &SharedState) -> Rc<Ui>
     content.append(&status_bar);
     content.append(&stack);
     content.append(&page_bar);
+    content.append(&sel_bar);
     main_h.append(&content);
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -532,6 +810,8 @@ fn build_main_ui(window: &adw::ApplicationWindow, state: &SharedState) -> Rc<Ui>
         btn_export,
         btn_import,
         page_bar,
+        sel_bar,
+        sel_label,
         dd_source,
         dd_dpi,
         dd_mode,
@@ -539,7 +819,10 @@ fn build_main_ui(window: &adw::ApplicationWindow, state: &SharedState) -> Rc<Ui>
         profile_combo,
         sw_duplex,
         sw_blank,
+        sw_deskew,
+        sw_flip_even,
         thumbs: RefCell::new(HashMap::new()),
+        thumbs_pending: RefCell::new(std::collections::HashSet::new()),
         pics: RefCell::new(Vec::new()),
         tiles: RefCell::new(Vec::new()),
         suppress: Cell::new(false),
@@ -553,6 +836,8 @@ fn build_main_ui(window: &adw::ApplicationWindow, state: &SharedState) -> Rc<Ui>
     // Начальные состояния переключателей (сохранённые настройки).
     ui.sw_duplex.set_active(state.borrow().duplex_manual);
     ui.sw_blank.set_active(state.borrow().skip_blank);
+    ui.sw_deskew.set_active(state.borrow().auto_deskew);
+    ui.sw_flip_even.set_active(state.borrow().auto_flip_even);
 
     ui
 }
@@ -625,11 +910,12 @@ fn install_actions(ctx: &Ctx) {
     bind!("add-device", open_add_device);
     bind!("import", open_import);
     bind!("preview", do_preview);
-    bind!("save-pdf", |ctx| open_export_dialog(ctx, ExportKind::Pdf));
-    bind!("export", |ctx| open_export_dialog(ctx, ExportKind::Pdf));
-    bind!("export-png", |ctx| open_export_dialog(ctx, ExportKind::Png));
-    bind!("export-jpeg", |ctx| open_export_dialog(ctx, ExportKind::Jpeg));
-    bind!("export-tiff", |ctx| open_export_dialog(ctx, ExportKind::Tiff));
+    // Сохранение: если есть выделенные страницы — спрашиваем «выбранные или все».
+    bind!("save-pdf", |ctx| ask_save_scope(ctx, ExportKind::Pdf));
+    bind!("export", |ctx| ask_save_scope(ctx, ExportKind::Pdf));
+    bind!("export-png", |ctx| ask_save_scope(ctx, ExportKind::Png));
+    bind!("export-jpeg", |ctx| ask_save_scope(ctx, ExportKind::Jpeg));
+    bind!("export-tiff", |ctx| ask_save_scope(ctx, ExportKind::Tiff));
     bind!("send-folder", send_to_folder);
     bind!("send-email", send_by_email);
     bind!("settings", |ctx| dialogs::show_settings(ctx));
@@ -647,6 +933,16 @@ fn install_actions(ctx: &Ctx) {
     bind!("rotate-all-right", |ctx| rotate_all(ctx, true));
     bind!("enhance-all", enhance_all);
     bind!("autofix-all", autofix_all);
+    bind!("sel-rotate-left", |ctx| rotate_selected(ctx, false));
+    bind!("sel-rotate-right", |ctx| rotate_selected(ctx, true));
+    bind!("sel-deskew", deskew_selected);
+    bind!("sel-delete", delete_selected);
+    bind!("sel-save", export_selected);
+    bind!("sel-all", select_all_pages);
+    bind!("sel-clear", clear_selection);
+    bind!("purge-blank", purge_blank_now);
+    bind!("deskew-all", deskew_all_pages);
+    bind!("flip-even", flip_even_pages);
     bind!("profile-save", |ctx| dialogs::show_save_profile(ctx));
     bind!("profile-manage", |ctx| dialogs::show_profiles(ctx));
     bind!("log", |ctx| dialogs::show_log(ctx));
@@ -674,6 +970,9 @@ fn install_actions(ctx: &Ctx) {
         app.set_accels_for_action("win.rotate-right", &["<Primary>R"]);
         app.set_accels_for_action("win.rotate-left", &["<Primary><Shift>R"]);
         app.set_accels_for_action("win.clear-all", &["<Primary>Delete"]);
+        app.set_accels_for_action("win.sel-all", &["<Primary>A"]);
+        app.set_accels_for_action("win.sel-clear", &["<Primary><Shift>A"]);
+        app.set_accels_for_action("win.sel-delete", &["<Primary><Shift>Delete"]);
     }
 
     // Перетаскивание файлов изображений в окно (drag & drop).
@@ -810,6 +1109,24 @@ fn install_actions(ctx: &Ctx) {
             let on = sw.is_active();
             ctx.state.borrow_mut().skip_blank = on;
             ctx.state.borrow_mut().set_setting("skip_blank", if on { "1" } else { "0" });
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        let sw = ctx.ui.sw_deskew.clone();
+        sw.connect_active_notify(move |sw| {
+            let on = sw.is_active();
+            ctx.state.borrow_mut().auto_deskew = on;
+            ctx.state.borrow_mut().set_setting("auto_deskew", if on { "1" } else { "0" });
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        let sw = ctx.ui.sw_flip_even.clone();
+        sw.connect_active_notify(move |sw| {
+            let on = sw.is_active();
+            ctx.state.borrow_mut().auto_flip_even = on;
+            ctx.state.borrow_mut().set_setting("auto_flip_even", if on { "1" } else { "0" });
         });
     }
 
@@ -999,6 +1316,18 @@ fn refresh_option_dropdowns(ctx: &Ctx) {
     let sel = modes.iter().position(|m| *m == opts.mode).unwrap_or(0);
     ctx.ui.dd_mode.set_selected(sel as u32);
 
+    // Формат (модель пересобирается: порядок = PageFormat::all(),
+    // заодно восстанавливается сохранённый формат после смены языка).
+    let formats = PageFormat::all();
+    let items: Vec<String> = formats
+        .iter()
+        .map(|f| t(lang, &format!("opt.format.{}", f.key())))
+        .collect();
+    let refs: Vec<&str> = items.iter().map(|s| s.as_str()).collect();
+    ctx.ui.dd_format.set_model(Some(&gtk::StringList::new(&refs)));
+    let sel = formats.iter().position(|f| *f == opts.format).unwrap_or(0);
+    ctx.ui.dd_format.set_selected(sel as u32);
+
     ctx.ui.suppress.set(false);
 }
 
@@ -1164,12 +1493,87 @@ pub fn select_device(ctx: &Ctx, dev: ScannerDevice) {
         st.caps = None;
         st.set_setting("device", &dev.device_name);
     }
-    rebuild_device_combo(ctx);
-    set_status(ctx, &dev.name, false);
-    let id = ctx.worker.request(Request::Capabilities {
-        device: dev.device_name.clone(),
-    });
-    ctx.pending.borrow_mut().insert(id, Pending::Capabilities);
+    // Перестраиваем комбобокс ТОЛЬКО если он расходится с state.devices
+    // (старт, добавленное устройство, обновлённый список). Перестройка
+    // модели ПРЯМО внутри обработки «selection changed» (пользователь
+    // выбрал устройство в списке) вешала GTK намертво: set_model ->
+    // пересоздание строк -> синхронный X11-запрос тултипа строки
+    // (XIGetClientPointer), ответ на который не приходил (репро на Xvfb:
+    // главный поток навсегда остаётся в poll() внутри xcb_writev) —
+    // симптом «выбираешь сканер — всё окно замерло» (РЕД ОС).
+    let (count, sel, idx) = {
+        let st = ctx.state.borrow();
+        (
+            st.devices.len(),
+            ctx.ui.device_combo.selected() as usize,
+            st.devices
+                .iter()
+                .position(|d| d.device_name == dev.device_name),
+        )
+    };
+    let n_items = ctx
+        .ui
+        .device_combo
+        .model()
+        .map(|m| m.n_items() as usize)
+        .unwrap_or(0);
+    if idx != Some(sel) || n_items != count {
+        rebuild_device_combo(ctx);
+    }
+    set_status(ctx, &t(ctx.state.borrow().lang, "device.checking"), false);
+    request_caps(ctx, &dev.device_name);
+}
+
+/// Запросить возможности устройства. Повторный запрос по тому же устройству,
+/// пока предыдущий не отработал, не ставится в очередь — иначе быстрые
+/// переключения сканеров копили очередь на десятки секунд и приложение
+/// выглядело зависшим. Если ответ не пришёл за CAPS_STALE секунд (воркер
+/// умер или потерял ответ), запись считается протухшей и перевыбор
+/// устройства снова отправляет запрос, а не молча пропускает его.
+fn request_caps(ctx: &Ctx, device_name: &str) {
+    const CAPS_STALE: std::time::Duration = std::time::Duration::from_secs(25);
+    {
+        let mut map = ctx.caps_pending.borrow_mut();
+        if let Some((_, sent)) = map.get(device_name) {
+            if sent.elapsed() < CAPS_STALE {
+                return;
+            }
+        }
+        map.remove(device_name);
+    }
+    match ctx
+        .worker
+        .request(Request::Capabilities { device: device_name.to_string() })
+    {
+        Some(id) => {
+            ctx.caps_pending
+                .borrow_mut()
+                .insert(device_name.to_string(), (id, std::time::Instant::now()));
+            ctx.pending
+                .borrow_mut()
+                .insert(id, Pending::Capabilities(device_name.to_string()));
+        }
+        None => {
+            // Воркер не отвечает и не перезапускается — честно помечаем
+            // устройство и не оставляем «вечную» проверку.
+            set_device_status(ctx, device_name, crate::state::DevStatus::Down);
+            set_status(ctx, &t(ctx.state.borrow().lang, "worker.dead.toast"), true);
+            scanner_core::config::append_log("worker: не удалось отправить запрос возможностей");
+        }
+    }
+}
+
+/// Снять флаг «запрос возможностей в пути» только если ответ принадлежит
+/// актуальному запросу (устаревший ответ не должен отменять новый).
+fn caps_pending_done(ctx: &Ctx, device_name: &str, id: u64) {
+    let mut map = ctx.caps_pending.borrow_mut();
+    if map
+        .get(device_name)
+        .map(|&(req_id, _)| req_id == id)
+        .unwrap_or(false)
+    {
+        map.remove(device_name);
+    }
 }
 
 pub fn add_manual_device(ctx: &Ctx, dev: ScannerDevice) {
@@ -1214,8 +1618,16 @@ fn fill_found_list(ctx: &Ctx, ad: &AddDeviceUi) {
 pub fn refresh_devices(ctx: &Ctx) {
     let lang = ctx.state.borrow().lang;
     set_status(ctx, &t(lang, "device.searching"), false);
-    let id = ctx.worker.request(Request::ListDevices);
-    ctx.pending.borrow_mut().insert(id, Pending::Devices);
+    match ctx.worker.request(Request::ListDevices) {
+        Some(id) => {
+            ctx.pending.borrow_mut().insert(id, Pending::Devices);
+        }
+        None => {
+            // Запрос доставить не удалось — снимаем «поиск», иначе статус
+            // «Идёт поиск устройств…» останется навсегда.
+            set_status(ctx, &t(lang, "worker.dead.toast"), true);
+        }
+    }
 }
 
 fn merge_devices(ctx: &Ctx, found: Vec<ScannerDevice>) {
@@ -1253,10 +1665,7 @@ fn merge_devices(ctx: &Ctx, found: Vec<ScannerDevice>) {
 
     // Запросить возможности выбранного.
     if let Some(dev) = ctx.state.borrow().device.clone() {
-        let id = ctx
-            .worker
-            .request(Request::Capabilities { device: dev.device_name });
-        ctx.pending.borrow_mut().insert(id, Pending::Capabilities);
+        request_caps(ctx, &dev.device_name);
     }
 
     if let Some(ad) = ctx.ui.add_dialog.borrow().as_ref() {
@@ -1269,11 +1678,6 @@ fn merge_devices(ctx: &Ctx, found: Vec<ScannerDevice>) {
 
 pub fn do_scan(ctx: &Ctx) {
     let lang = ctx.state.borrow().lang;
-    // Защита от повторного запуска (двойной клик, отклик ещё в очереди):
-    // два параллельных задания ломают SANE-устройство и «зависают».
-    if ctx.state.borrow().scanning {
-        return;
-    }
     let dev = match ctx.state.borrow().device.clone() {
         Some(d) => d,
         None => {
@@ -1296,6 +1700,8 @@ pub fn do_scan(ctx: &Ctx) {
             st.duplex_front_start = st.pages.len();
             st.duplex_front_count = 0;
         }
+        // Начало пакета задания — для авто-обработки новых страниц.
+        st.job_start = st.pages.len();
         st.scanning = true;
     }
     set_scanning_ui(ctx, true);
@@ -1305,12 +1711,30 @@ pub fn do_scan(ctx: &Ctx) {
         t(lang, "status.scanning")
     };
     set_status(ctx, &status_text, false);
+    // Сторож отсчитывает время с момента запуска задания.
+    ctx.last_scan_event.set(std::time::Instant::now());
+    ctx.auto_cancel_sent.set(None);
 
-    ctx.worker.request(Request::Scan {
-        device: dev.device_name,
-        options,
-        out_dir: out_dir.to_string_lossy().into_owned(),
-    });
+    if ctx
+        .worker
+        .request(Request::Scan {
+            device: dev.device_name,
+            options,
+            out_dir: out_dir.to_string_lossy().into_owned(),
+        })
+        .is_none()
+    {
+        // Запрос не доставлен (воркер мёртв и не перезапустился):
+        // снимаем блокировку интерфейса, иначе все контролы остаются
+        // нечувствительными до перезапуска приложения.
+        {
+            let mut st = ctx.state.borrow_mut();
+            st.scanning = false;
+            st.duplex_pass = crate::state::DuplexPass::None;
+        }
+        set_scanning_ui(ctx, false);
+        set_status(ctx, &t(lang, "worker.dead.toast"), true);
+    }
 }
 
 /// Предпросмотр: если есть устройство — низкое DPI с планшета (страница
@@ -1319,19 +1743,25 @@ fn do_preview(ctx: &Ctx) {
     let lang = ctx.state.borrow().lang;
     let dev = ctx.state.borrow().device.clone();
     match dev {
-        Some(dev)
-            if !ctx.state.borrow().scanning && !ctx.state.borrow().previewing =>
-        {
+        Some(dev) if !ctx.state.borrow().scanning => {
             ctx.state.borrow_mut().previewing = true;
+            ctx.preview_started.set(Some(std::time::Instant::now()));
             let out_dir = scanner_core::config::tmp_scan_dir()
                 .join(format!("preview-{}", chrono::Local::now().format("%Y%m%d-%H%M%S%3f")));
             set_status(ctx, &t(lang, "preview.title"), false);
-            let id = ctx.worker.request(Request::Preview {
+            match ctx.worker.request(Request::Preview {
                 device: dev.device_name,
                 dpi: 75,
                 out_dir: out_dir.to_string_lossy().into_owned(),
-            });
-            ctx.pending.borrow_mut().insert(id, Pending::Preview);
+            }) {
+                Some(id) => {
+                    ctx.pending.borrow_mut().insert(id, Pending::Preview);
+                }
+                None => {
+                    ctx.state.borrow_mut().previewing = false;
+                    set_status(ctx, &t(lang, "worker.dead.toast"), true);
+                }
+            }
         }
         _ => dialogs::show_preview(ctx),
     }
@@ -1378,20 +1808,23 @@ fn finish_duplex(ctx: &Ctx) {
         let st = ctx.state.borrow();
         (st.duplex_front_start, st.duplex_front_count, st.pages.len())
     };
-    let front: Vec<crate::state::PageItem> =
-        ctx.state.borrow().pages[front_start..front_start + front_count].to_vec();
-    let back: Vec<crate::state::PageItem> = ctx.state.borrow().pages[front_start + front_count..]
-        .to_vec();
+    // Защита от удаления/перестановки/импорта страниц между проходами:
+    // индексы не должны выходить за границы документа.
+    let front_start = front_start.min(total);
+    let front_end = front_start.saturating_add(front_count).min(total);
+    let front: Vec<PageItem> = ctx.state.borrow().pages[front_start..front_end].to_vec();
+    let back: Vec<PageItem> = ctx.state.borrow().pages[front_end..].to_vec();
     let merged = scanner_core::duplex::interleave_duplex(&front, &back);
     let count = merged.len();
     {
         let mut st = ctx.state.borrow_mut();
-        st.pages.splice(
-            front_start..total,
-            merged,
-        );
+        st.pages.splice(front_start..total, merged);
         st.duplex_pass = crate::state::DuplexPass::None;
-        st.selected = Some(front_start.min(st.pages.len().saturating_sub(1)));
+        st.selected = if st.pages.is_empty() {
+            None
+        } else {
+            Some(front_start.min(st.pages.len() - 1))
+        };
     }
     rebuild_gallery(ctx);
     let lang = ctx.state.borrow().lang;
@@ -1406,7 +1839,9 @@ fn finish_duplex(ctx: &Ctx) {
 pub fn do_cancel(ctx: &Ctx) {
     let lang = ctx.state.borrow().lang;
     set_status(ctx, &t(lang, "status.cancelling"), false);
-    ctx.worker.request(Request::Cancel);
+    // Если воркер мёртв и не перезапустился — отменять нечего, статус
+    // сканирования будет снят обработчиком Dead/следующим действием.
+    let _ = ctx.worker.request(Request::Cancel);
 }
 
 fn set_scanning_ui(ctx: &Ctx, scanning: bool) {
@@ -1430,7 +1865,7 @@ fn set_scanning_ui(ctx: &Ctx, scanning: bool) {
 // ---------------------------------------------------------------------------
 // Страницы
 
-fn rebuild_gallery(ctx: &Ctx) {
+pub fn rebuild_gallery(ctx: &Ctx) {
     let lang = ctx.state.borrow().lang;
     let ui = &ctx.ui;
     let state = ctx.state.borrow();
@@ -1443,29 +1878,50 @@ fn rebuild_gallery(ctx: &Ctx) {
     }
 
     for (idx, page) in state.pages.iter().enumerate() {
-        let tile = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let inner = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let tile = gtk::Overlay::new();
         tile.add_css_class("page-tile");
+        tile.set_child(Some(&inner));
         if state.selected == Some(idx) {
             tile.add_css_class("page-tile-selected");
+        }
+        if state.multi_sel.contains(&idx) {
+            tile.add_css_class("page-tile-multi");
+            let badge = gtk::Image::from_icon_name("object-select-symbolic");
+            badge.add_css_class("sel-badge");
+            badge.set_halign(gtk::Align::End);
+            badge.set_valign(gtk::Align::Start);
+            badge.set_margin_top(6);
+            badge.set_margin_end(6);
+            tile.add_overlay(&badge);
         }
 
         let pic = gtk::Picture::new();
         pic.set_size_request(184, 244);
         pic.set_halign(gtk::Align::Center);
-        tile.append(&pic);
+        inner.append(&pic);
         ui.pics.borrow_mut().push(pic.clone());
 
         let label = gtk::Label::new(Some(&scanner_core::tf!(lang, "page.n", idx + 1)));
         label.add_css_class("page-number");
-        tile.append(&label);
+        inner.append(&label);
 
         {
             let ctx = ctx.clone();
             let idx = idx;
             let gesture = gtk::GestureClick::new();
-            gesture.connect_pressed(move |g, _, _, _| {
+            gesture.connect_pressed(move |g, _n, _x, _y| {
                 g.set_state(gtk::EventSequenceState::Claimed);
-                select_page(&ctx, idx);
+                // Ctrl+щелчок — мультивыбор, обычный щелчок — одна страница.
+                let ctrl = g
+                    .current_event()
+                    .map(|e| e.modifier_state().contains(gdk::ModifierType::CONTROL_MASK))
+                    .unwrap_or(false);
+                if ctrl {
+                    toggle_multi_select(&ctx, idx);
+                } else {
+                    select_page(&ctx, idx);
+                }
             });
             tile.add_controller(gesture);
         }
@@ -1516,11 +1972,18 @@ fn rebuild_gallery(ctx: &Ctx) {
             let src = page.source.clone();
             let edit = page.edit;
             let out = thumb_path;
-            std::thread::spawn(move || {
-                if crate::state::render_thumb(&src, &edit, &out).is_ok() {
+            // Задание на этот эскиз уже идёт — не плодим дубли при
+            // перестройке галереи после каждой отсканированной страницы.
+            let spawn = !ui.thumbs_pending.borrow().contains(&key);
+            if spawn {
+                ui.thumbs_pending.borrow_mut().insert(key.clone());
+                std::thread::spawn(move || {
+                    // ThumbReady шлём и при неудаче рендера: обработчик
+                    // освобождает слот pending в любом случае.
+                    let _ = crate::state::render_thumb(&src, &edit, &out);
                     tx.send_blocking(UiMsg::ThumbReady { idx, path: out }).ok();
-                }
-            });
+                });
+            }
         }
     }
 
@@ -1546,6 +2009,7 @@ fn rebuild_gallery(ctx: &Ctx) {
     }
 
     ui.suppress.set(false);
+    update_sel_bar(ctx);
     update_stack(ctx, state.pages.len());
 }
 
@@ -1571,15 +2035,76 @@ fn update_stack(ctx: &Ctx, page_count: usize) {
 }
 
 pub fn select_page(ctx: &Ctx, idx: usize) {
-    ctx.state.borrow_mut().selected = Some(idx);
+    {
+        let mut st = ctx.state.borrow_mut();
+        st.selected = Some(idx);
+        st.multi_sel.clear();
+    }
+    update_tile_classes(ctx);
+    update_sel_bar(ctx);
+}
+
+/// Ctrl+щелчок: добавить/убрать страницу из выделения.
+fn toggle_multi_select(ctx: &Ctx, idx: usize) {
+    {
+        let mut st = ctx.state.borrow_mut();
+        if !st.multi_sel.remove(&idx) {
+            st.multi_sel.insert(idx);
+        }
+    }
+    // Бейдж на плитке — часть дерева, проще перестроить.
+    rebuild_gallery(ctx);
+}
+
+fn update_tile_classes(ctx: &Ctx) {
+    let (selected, multi) = {
+        let st = ctx.state.borrow();
+        (st.selected, st.multi_sel.clone())
+    };
     let tiles = ctx.ui.tiles.borrow();
     for (i, tile) in tiles.iter().enumerate() {
-        if i == idx {
+        if selected == Some(i) {
             tile.add_css_class("page-tile-selected");
         } else {
             tile.remove_css_class("page-tile-selected");
         }
+        if multi.contains(&i) {
+            tile.add_css_class("page-tile-multi");
+        } else {
+            tile.remove_css_class("page-tile-multi");
+        }
     }
+}
+
+/// Обновить панель выделенных страниц: счётчик и видимость.
+fn update_sel_bar(ctx: &Ctx) {
+    let (lang, n) = {
+        let st = ctx.state.borrow();
+        (st.lang, st.multi_sel.len())
+    };
+    ctx.ui
+        .sel_label
+        .set_text(&scanner_core::tf!(lang, "sel.count", n));
+    ctx.ui.sel_bar.set_visible(n > 0);
+}
+
+fn select_all_pages(ctx: &Ctx) {
+    {
+        let mut st = ctx.state.borrow_mut();
+        let n = st.pages.len();
+        st.multi_sel = (0..n).collect();
+    }
+    update_tile_classes(ctx);
+    update_sel_bar(ctx);
+}
+
+fn clear_selection(ctx: &Ctx) {
+    {
+        let mut st = ctx.state.borrow_mut();
+        st.multi_sel.clear();
+    }
+    update_tile_classes(ctx);
+    update_sel_bar(ctx);
 }
 
 pub fn set_page_crop(ctx: &Ctx, idx: usize, crop: Option<CropRect>) {
@@ -1592,16 +2117,37 @@ pub fn set_page_crop(ctx: &Ctx, idx: usize, crop: Option<CropRect>) {
     rebuild_gallery(ctx);
 }
 
+/// Сменить поворот страницы, перенося рамку обрезки и доворот вместе с кадром.
+///
+/// Рамка хранится в долях сторон — без пересчёта после поворота она «срезала»
+/// бы уже другой угол страницы (баг «при повороте изображение режется»). Доворот
+/// (deskew) при повороте на 90/270 меняет знак, на 180 — сохраняется.
+fn apply_rotation(edit: &mut scanner_core::imageproc::PageEdit, new_rot: Rotation) {
+    let old = edit.rotation;
+    if old == new_rot {
+        return;
+    }
+    edit.crop = edit
+        .crop
+        .map(|c| scanner_core::imageproc::rotate_crop_rect(c, old, new_rot));
+    let turns = (new_rot as i32 - old as i32).rem_euclid(4);
+    if turns == 1 || turns == 3 {
+        edit.deskew = -edit.deskew;
+    }
+    edit.rotation = new_rot;
+}
+
 fn rotate_page(ctx: &Ctx, clockwise: bool) {
     {
         let mut st = ctx.state.borrow_mut();
         if let Some(sel) = st.selected {
             if let Some(page) = st.pages.get_mut(sel) {
-                page.edit.rotation = if clockwise {
+                let new_rot = if clockwise {
                     page.edit.rotation.next_cw()
                 } else {
                     page.edit.rotation.next_ccw()
                 };
+                apply_rotation(&mut page.edit, new_rot);
             }
         }
     }
@@ -1673,18 +2219,204 @@ fn autofix_pages(ctx: &Ctx, indices: Vec<usize>) {
     });
 }
 
+// ---------------------------------------------------------------------------
+// Выравнивание (deskew без обрезки) и разворот чётных страниц (0.3)
+
+/// Выровнять выбранные страницы (мультивыбор).
+fn deskew_selected(ctx: &Ctx) {
+    let indices = sorted_selection(&ctx.state.borrow());
+    if indices.is_empty() {
+        let lang = ctx.state.borrow().lang;
+        toast(ctx, &t(lang, "sel.empty"));
+        return;
+    }
+    deskew_pages(ctx, indices);
+}
+
+/// Выровнять все страницы.
+fn deskew_all_pages(ctx: &Ctx) {
+    let indices: Vec<usize> = (0..ctx.state.borrow().pages.len()).collect();
+    if indices.is_empty() {
+        return;
+    }
+    deskew_pages(ctx, indices);
+}
+
+/// Оценить угол перекоса списка страниц в фоне и применить доворот.
+fn deskew_pages(ctx: &Ctx, indices: Vec<usize>) {
+    let jobs: Vec<(usize, PathBuf, Rotation)> = {
+        let st = ctx.state.borrow();
+        indices
+            .into_iter()
+            .filter_map(|i| {
+                st.pages
+                    .get(i)
+                    .map(|p| (i, p.source.clone(), p.edit.rotation))
+            })
+            .collect()
+    };
+    if jobs.is_empty() {
+        return;
+    }
+    let lang = ctx.state.borrow().lang;
+    set_status(ctx, &t(lang, "deskew.running"), false);
+
+    let tx = ctx.ui_msg_tx.clone();
+    std::thread::spawn(move || {
+        let mut results = Vec::with_capacity(jobs.len());
+        for (idx, src, rot) in jobs {
+            // compute_autofix даёт и рамку, но здесь берём только угол:
+            // «выровнять» не должно менять границы страницы.
+            if let Ok((angle, _crop)) = crate::state::compute_autofix(&src, rot) {
+                results.push((idx, angle));
+            }
+        }
+        tx.send_blocking(UiMsg::DeskewFixed(results)).ok();
+    });
+}
+
+/// Развернуть чётные страницы (оборотные стороны дуплексных листов) на 180°.
+fn flip_even_pages(ctx: &Ctx) {
+    let lang = ctx.state.borrow().lang;
+    if ctx.state.borrow().pages.is_empty() {
+        toast(ctx, &t(lang, "status.no_pages"));
+        return;
+    }
+    let flipped = flip_even_in_range(ctx, 0);
+    if flipped > 0 {
+        toast(ctx, &scanner_core::tf!(lang, "flip.done", flipped));
+    }
+}
+
+/// Поворот на 180° каждой второй страницы начиная с `start + 1`
+/// (вторая, четвёртая, … страница пакета). Возвращает число страниц.
+fn flip_even_in_range(ctx: &Ctx, start: usize) -> usize {
+    let flipped = {
+        let mut st = ctx.state.borrow_mut();
+        let mut count = 0usize;
+        let mut i = start + 1;
+        while i < st.pages.len() {
+            let new_rot = st.pages[i].edit.rotation.rotated_180();
+            apply_rotation(&mut st.pages[i].edit, new_rot);
+            count += 1;
+            i += 2;
+        }
+        count
+    };
+    if flipped > 0 {
+        rebuild_gallery(ctx);
+    }
+    flipped
+}
+
 fn rotate_all(ctx: &Ctx, clockwise: bool) {
+    let indices: Vec<usize> = (0..ctx.state.borrow().pages.len()).collect();
+    rotate_indices(ctx, &indices, clockwise);
+}
+
+/// Поворот списка страниц (мультивыбор или все).
+fn rotate_indices(ctx: &Ctx, indices: &[usize], clockwise: bool) {
     {
         let mut st = ctx.state.borrow_mut();
-        for page in st.pages.iter_mut() {
-            page.edit.rotation = if clockwise {
-                page.edit.rotation.next_cw()
-            } else {
-                page.edit.rotation.next_ccw()
-            };
+        for &i in indices {
+            if let Some(page) = st.pages.get_mut(i) {
+                let new_rot = if clockwise {
+                    page.edit.rotation.next_cw()
+                } else {
+                    page.edit.rotation.next_ccw()
+                };
+                apply_rotation(&mut page.edit, new_rot);
+            }
         }
     }
     rebuild_gallery(ctx);
+}
+
+fn sorted_selection(st: &crate::state::AppState) -> Vec<usize> {
+    let mut v: Vec<usize> = st.multi_sel.iter().copied().collect();
+    v.sort_unstable();
+    v
+}
+
+fn rotate_selected(ctx: &Ctx, clockwise: bool) {
+    let indices = sorted_selection(&ctx.state.borrow());
+    if indices.is_empty() {
+        let lang = ctx.state.borrow().lang;
+        toast(ctx, &t(lang, "sel.empty"));
+        return;
+    }
+    rotate_indices(ctx, &indices, clockwise);
+}
+
+/// Удалить выделенные страницы.
+fn delete_selected(ctx: &Ctx) {
+    let indices = sorted_selection(&ctx.state.borrow());
+    if indices.is_empty() {
+        let lang = ctx.state.borrow().lang;
+        toast(ctx, &t(lang, "sel.empty"));
+        return;
+    }
+    {
+        let mut st = ctx.state.borrow_mut();
+        for &i in indices.iter().rev() {
+            if i < st.pages.len() {
+                st.pages.remove(i);
+            }
+        }
+        st.multi_sel.clear();
+        st.selected = if st.pages.is_empty() {
+            None
+        } else {
+            st.selected.map(|s| s.min(st.pages.len() - 1))
+        };
+    }
+    let lang = ctx.state.borrow().lang;
+    let n = indices.len();
+    rebuild_gallery(ctx);
+    toast(ctx, &scanner_core::tf!(lang, "sel.deleted", n));
+}
+
+/// Экспорт только выделенных страниц (обычный диалог экспорта).
+fn export_selected(ctx: &Ctx) {
+    let indices = sorted_selection(&ctx.state.borrow());
+    if indices.is_empty() {
+        let lang = ctx.state.borrow().lang;
+        toast(ctx, &t(lang, "sel.empty"));
+        return;
+    }
+    open_export_dialog_only(ctx, ExportKind::Pdf, Some(indices));
+}
+
+/// Убрать пустые страницы из уже отсканированных (в фоне).
+fn purge_blank_now(ctx: &Ctx) {
+    let (jobs, threshold) = {
+        let st = ctx.state.borrow();
+        let jobs: Vec<(usize, PathBuf)> = st
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i, p.source.clone()))
+            .collect();
+        (jobs, st.blank_threshold)
+    };
+    if jobs.is_empty() {
+        return;
+    }
+    let lang = ctx.state.borrow().lang;
+    set_status(ctx, &t(lang, "blank.checking"), false);
+    let tx = ctx.ui_msg_tx.clone();
+    std::thread::spawn(move || {
+        let mut removed = Vec::new();
+        for (i, src) in jobs {
+            if matches!(
+                scanner_core::imageproc::is_blank_file(&src, threshold),
+                Ok(true)
+            ) {
+                removed.push(i);
+            }
+        }
+        tx.send_blocking(UiMsg::PurgedBlanks(removed)).ok();
+    });
 }
 
 fn enhance_all(ctx: &Ctx) {
@@ -1900,12 +2632,56 @@ fn choose_folder(ctx: &Ctx, title: &str, on_pick: impl Fn(&Ctx, PathBuf) + 'stat
 
 /// Диалог экспорта: формат, шаблон имени, OCR, подписание, отправка.
 pub fn open_export_dialog(ctx: &Ctx, default: ExportKind) {
+    open_export_dialog_only(ctx, default, None);
+}
+
+/// Диалог экспорта с ограничением по страницам (мультивыбор).
+pub fn open_export_dialog_only(ctx: &Ctx, default: ExportKind, only: Option<Vec<usize>>) {
     let lang = ctx.state.borrow().lang;
     if ctx.state.borrow().pages.is_empty() {
         toast(ctx, &t(lang, "status.no_pages"));
         return;
     }
+    ctx.state.borrow_mut().export_only = only;
     dialogs::show_export(ctx, default);
+}
+
+/// Сохранение «выбранные или все»: при непустом мультивыборе спрашиваем,
+/// что сохранить, иначе сразу открываем обычный диалог экспорта.
+fn ask_save_scope(ctx: &Ctx, kind: ExportKind) {
+    let sel = sorted_selection(&ctx.state.borrow());
+    if sel.is_empty() {
+        open_export_dialog(ctx, kind);
+        return;
+    }
+    let lang = ctx.state.borrow().lang;
+    let dialog = adw::MessageDialog::builder()
+        .heading(&t(lang, "save.ask.title"))
+        .body(&t(lang, "save.ask.body"))
+        .transient_for(&ctx.ui.window)
+        .modal(true)
+        .build();
+    dialog.add_response("cancel", &t(lang, "app.cancel"));
+    dialog.set_close_response("cancel");
+    dialog.add_response(
+        "selected",
+        &scanner_core::tf!(lang, "save.ask.selected", sel.len()),
+    );
+    dialog.add_response("all", &t(lang, "save.ask.all"));
+    dialog.set_response_appearance("all", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("all"));
+    {
+        let ctx = ctx.clone();
+        dialog.connect_response(None, move |_d, response| match response {
+            "all" => open_export_dialog(&ctx, kind),
+            "selected" => {
+                let only = sorted_selection(&ctx.state.borrow());
+                open_export_dialog_only(&ctx, kind, Some(only));
+            }
+            _ => {}
+        });
+    }
+    dialog.present();
 }
 
 // Публичные обёртки для вызовов из ui::dialogs (модуль dialogs — брат app).
@@ -1940,10 +2716,14 @@ fn start_export_with_opts(
     sign: bool,
 ) {
     let jobs: Vec<(PathBuf, scanner_core::imageproc::PageEdit)> = {
-        let st = ctx.state.borrow();
+        let mut st = ctx.state.borrow_mut();
+        // export_only: экспорт только выделенных страниц (win.sel-save).
+        let only = st.export_only.take();
         st.pages
             .iter()
-            .map(|p| (p.source.clone(), p.edit))
+            .enumerate()
+            .filter(|(i, _)| only.as_ref().map_or(true, |v| v.contains(i)))
+            .map(|(_, p)| (p.source.clone(), p.edit))
             .collect()
     };
     let dpi = ctx.state.borrow().options.resolution.max(150);
@@ -2090,10 +2870,14 @@ fn export_to_tmp(
     kind: ExportKind,
 ) -> std::thread::JoinHandle<std::result::Result<Vec<PathBuf>, String>> {
     let jobs: Vec<(PathBuf, scanner_core::imageproc::PageEdit)> = {
-        let st = ctx.state.borrow();
+        let mut st = ctx.state.borrow_mut();
+        // export_only: экспорт только выделенных страниц (win.sel-save).
+        let only = st.export_only.take();
         st.pages
             .iter()
-            .map(|p| (p.source.clone(), p.edit))
+            .enumerate()
+            .filter(|(i, _)| only.as_ref().map_or(true, |v| v.contains(i)))
+            .map(|(_, p)| (p.source.clone(), p.edit))
             .collect()
     };
     let dpi = ctx.state.borrow().options.resolution.max(150);
@@ -2329,21 +3113,30 @@ pub fn handle_worker_msg(ctx: &Ctx, msg: WorkerIn) {
                         Err(e) => log::warn!("devices parse: {e}"),
                     }
                 }
-                Some(Pending::Capabilities) => {
+                Some(Pending::Capabilities(tagged)) => {
+                    // Ответ может прийти после смены устройства — применяем
+                    // его только если это всё ещё выбранное устройство.
+                    caps_pending_done(ctx, &tagged, id);
+                    let is_current = ctx
+                        .state
+                        .borrow()
+                        .device
+                        .as_ref()
+                        .map(|d| d.device_name == tagged)
+                        .unwrap_or(false);
                     match serde_json::from_value::<CapabilitiesResult>(result) {
-                        Ok(caps) => {
+                        Ok(caps) if is_current => {
                             ctx.state.borrow_mut().caps = Some(caps.capabilities);
-                            let selected = ctx.state.borrow().device.clone();
-                            if let Some(dev) = selected {
-                                set_device_status(ctx, &dev.device_name, crate::state::DevStatus::Ok);
-                            }
+                            set_device_status(ctx, &tagged, crate::state::DevStatus::Ok);
                             refresh_option_dropdowns(ctx);
                         }
+                        Ok(_) => log::debug!("устаревший ответ capabilities для {tagged} — пропущен"),
                         Err(e) => log::warn!("caps parse: {e}"),
                     }
                 }
                 Some(Pending::Preview) => {
                     ctx.state.borrow_mut().previewing = false;
+                    ctx.preview_started.set(None);
                     match serde_json::from_value::<scanner_core::PreviewResult>(result) {
                         Ok(prev) => {
                             dialogs::show_device_preview(ctx, PathBuf::from(prev.path));
@@ -2356,6 +3149,9 @@ pub fn handle_worker_msg(ctx: &Ctx, msg: WorkerIn) {
                     ad.check_btn.set_sensitive(true);
                     match serde_json::from_value::<TestIpResult>(result) {
                         Ok(res) => {
+                            // Найденный URI (airscan-discover / eSCL-проба) —
+                            // сохраняем и показываем в сниппете airscan.conf.
+                            *ad.found_uri.borrow_mut() = res.test.uri.clone();
                             ad.result_label.set_text(&res.test.message);
                             if res.test.ok {
                                 ad.result_label.remove_css_class("status-error");
@@ -2364,8 +3160,10 @@ pub fn handle_worker_msg(ctx: &Ctx, msg: WorkerIn) {
                                 ad.result_label.add_css_class("status-error");
                                 ad.save_btn.set_sensitive(false);
                             }
+                            dialogs::update_snippet(&ad, ctx.state.borrow().lang);
                         }
                         Err(e) => {
+                            *ad.found_uri.borrow_mut() = None;
                             ad.result_label.add_css_class("status-error");
                             ad.result_label.set_text(&e.to_string());
                             ad.save_btn.set_sensitive(false);
@@ -2382,12 +3180,14 @@ pub fn handle_worker_msg(ctx: &Ctx, msg: WorkerIn) {
                 Some(Pending::TestIp(ad)) => {
                     ad.spinner.stop();
                     ad.check_btn.set_sensitive(true);
+                    *ad.found_uri.borrow_mut() = None;
                     ad.result_label.add_css_class("status-error");
                     ad.result_label.set_text(&message);
                     ad.save_btn.set_sensitive(false);
                 }
                 Some(Pending::Preview) => {
                     ctx.state.borrow_mut().previewing = false;
+                    ctx.preview_started.set(None);
                     let lang = ctx.state.borrow().lang;
                     toast(ctx, &t(lang, "preview.failed"));
                     scanner_core::config::append_log(&format!("preview: {text}"));
@@ -2397,13 +3197,21 @@ pub fn handle_worker_msg(ctx: &Ctx, msg: WorkerIn) {
                         set_device_status(ctx, &dev.device_name, crate::state::DevStatus::Down);
                     }
                 }
-                Some(Pending::Capabilities) => {
-                    // Возможности не получены — устройство недоступно.
-                    let selected = ctx.state.borrow().device.clone();
-                    if let Some(dev) = selected {
-                        set_device_status(ctx, &dev.device_name, crate::state::DevStatus::Down);
+                Some(Pending::Capabilities(tagged)) => {
+                    caps_pending_done(ctx, &tagged, id);
+                    // Помечаем недоступным только если ошибка про текущее
+                    // устройство (устаревшие ответы не должны портить статус).
+                    let is_current = ctx
+                        .state
+                        .borrow()
+                        .device
+                        .as_ref()
+                        .map(|d| d.device_name == tagged)
+                        .unwrap_or(false);
+                    if is_current {
+                        set_device_status(ctx, &tagged, crate::state::DevStatus::Down);
+                        set_status(ctx, &text, true);
                     }
-                    set_status(ctx, &text, true);
                     scanner_core::config::append_log(&text);
                 }
                 Some(Pending::Devices) | None => {
@@ -2414,23 +3222,51 @@ pub fn handle_worker_msg(ctx: &Ctx, msg: WorkerIn) {
         }
         WorkerIn::Event(ev) => handle_scan_event(ctx, ev),
         WorkerIn::Dead(reason) => {
+            // Воркер умер — ответы на все висящие запросы не придут.
+            // Сбрасываем каждое ожидание, иначе интерфейс замирает:
+            // устройство навсегда «Проверка сканера…», диалог проверки IP
+            // крутит спиннер, заблокированные сканом кнопки не отпускаются.
+            for (_id, p) in ctx.pending.borrow_mut().drain() {
+                match p {
+                    Pending::Capabilities(name) => {
+                        ctx.caps_pending.borrow_mut().remove(&name);
+                    }
+                    Pending::Preview => {
+                        ctx.state.borrow_mut().previewing = false;
+                        ctx.preview_started.set(None);
+                    }
+                    Pending::TestIp(ad) => {
+                        ad.spinner.stop();
+                        ad.check_btn.set_sensitive(true);
+                        ad.save_btn.set_sensitive(false);
+                        *ad.found_uri.borrow_mut() = None;
+                        ad.result_label.add_css_class("status-error");
+                        ad.result_label
+                            .set_text(&t(ctx.state.borrow().lang, "worker.dead.toast"));
+                    }
+                    Pending::Devices => {}
+                }
+            }
+            ctx.caps_pending.borrow_mut().clear();
             ctx.state.borrow_mut().scanning = false;
             set_scanning_ui(ctx, false);
             let text = format!("scanner-worker: {reason}");
             set_status(ctx, &text, true);
             scanner_core::config::append_log(&text);
-            // Сбрасываем незавершённые запросы: после перезапуска воркера
-            // (по следующему действию пользователя) старые id не должны
-            // матчиться с новыми ответами, а диалоги — крутить спиннеры вечно.
-            let stale: Vec<_> = ctx.pending.borrow_mut().drain().collect();
-            for (_, p) in stale {
-                if let Pending::TestIp(ad) = p {
-                    ad.spinner.stop();
-                    ad.check_btn.set_sensitive(true);
-                    ad.result_label.add_css_class("status-error");
-                    ad.result_label.set_text(&text);
-                    ad.save_btn.set_sensitive(false);
-                }
+            // Статусную строку легко не заметить — дублируем всплывающим
+            // уведомлением (не спамим: не чаще раза в 10 секунд — при
+            // ленивом перезапуске смерть может повториться).
+            let now = std::time::Instant::now();
+            let show = ctx
+                .last_dead_toast
+                .get()
+                .map(|t: std::time::Instant| now.duration_since(t) >= std::time::Duration::from_secs(10))
+                .unwrap_or(true);
+            if show {
+                ctx.last_dead_toast.set(Some(now));
+                let toast = adw::Toast::new(&t(ctx.state.borrow().lang, "worker.dead.toast"));
+                toast.set_timeout(10);
+                ctx.ui.toast.add_toast(toast);
             }
         }
     }
@@ -2438,6 +3274,9 @@ pub fn handle_worker_msg(ctx: &Ctx, msg: WorkerIn) {
 
 fn handle_scan_event(ctx: &Ctx, ev: ScanEvent) {
     let lang = ctx.state.borrow().lang;
+    // Любое событие — признак живого задания для сторожа (сердцебиение
+    // воркера приходит каждые 10 с и тоже обновляет метку).
+    ctx.last_scan_event.set(std::time::Instant::now());
     match ev {
         ScanEvent::Started => {
             let status_text = if ctx.state.borrow().duplex_pass == crate::state::DuplexPass::Back {
@@ -2451,10 +3290,13 @@ fn handle_scan_event(ctx: &Ctx, ev: ScanEvent) {
             set_status(ctx, &scanner_core::tf!(lang, "status.page", page), false)
         }
         ScanEvent::PageProgress { percent, .. } => {
-            // Реальный прогресс страницы (если драйвер его отдаёт).
-            ctx.ui
-                .progress
-                .set_fraction((percent as f64 / 100.0).clamp(0.0, 1.0));
+            // percent < 0 — сердцебиение воркера (признак живого задания),
+            // полосу прогресса не двигаем.
+            if percent >= 0.0 {
+                ctx.ui
+                    .progress
+                    .set_fraction((percent as f64 / 100.0).clamp(0.0, 1.0));
+            }
         }
         ScanEvent::PageDone { page, path } => {
             let path = PathBuf::from(&path);
@@ -2462,7 +3304,9 @@ fn handle_scan_event(ctx: &Ctx, ev: ScanEvent) {
             let threshold = ctx.state.borrow().blank_threshold;
             if skip_blank {
                 // Проверка на пустоту в фоне: страница попадёт в документ
-                // только если на ней есть чернила.
+                // только если на ней есть чернила. Помечаем файл «в полёте»,
+                // чтобы reconcile по Finished не добавил его второй раз.
+                ctx.pending_blank.borrow_mut().insert(path.clone());
                 let tx = ctx.ui_msg_tx.clone();
                 std::thread::spawn(move || {
                     let blank = scanner_core::imageproc::is_blank_file(&path, threshold)
@@ -2473,22 +3317,50 @@ fn handle_scan_event(ctx: &Ctx, ev: ScanEvent) {
                 add_scanned_page(ctx, page, path);
             }
         }
-        ScanEvent::Finished { pages, .. } => {
+        ScanEvent::Finished { files, .. } => {
+            let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
             ctx.state.borrow_mut().scanning = false;
+            ctx.auto_cancel_sent.set(None);
             set_scanning_ui(ctx, false);
+            // Страницы, для которых PageDone не дошёл (планшет не шлёт его
+            // вовсе, последняя страница ADF могла появиться в паузе между
+            // опросами): дополняем документ из финального списка файлов.
+            // Без этого после успешного скана оставалось «пока нет страниц».
+            reconcile_finished_pages(ctx, &files);
+            // Убираем плитку-«шестерёнку»: галерея не перестраивалась
+            // после конца скана, и спиннер крутился бесконечно.
+            rebuild_gallery(ctx);
             match ctx.state.borrow().duplex_pass {
                 crate::state::DuplexPass::Front => {
                     // Лицевые готовы: запоминаем их количество и ждём переворота.
-                    let n = pages as usize;
-                    ctx.state.borrow_mut().duplex_front_count = n;
-                    ctx.state.borrow_mut().duplex_pass = crate::state::DuplexPass::AwaitingFlip;
+                    // Считаем по факту в документе (skip_blank мог отбросить
+                    // пустые лицевые — счётчик воркера был бы завышен).
+                    let mut st = ctx.state.borrow_mut();
+                    let n = st.pages.len().saturating_sub(st.duplex_front_start);
+                    st.duplex_front_count = n;
+                    st.duplex_pass = crate::state::DuplexPass::AwaitingFlip;
+                    drop(st);
                     show_flip_dialog(ctx, n);
                 }
                 crate::state::DuplexPass::Back => finish_duplex(ctx),
                 _ => {
+                    // Авто-разворот чётных страниц (оборотные стороны дуплекса)
+                    // в пределах пакета текущего задания.
+                    let (auto_flip, job_start) = {
+                        let st = ctx.state.borrow();
+                        (st.auto_flip_even, st.job_start)
+                    };
+                    let flipped = if auto_flip {
+                        flip_even_in_range(ctx, job_start)
+                    } else {
+                        0
+                    };
+                    if flipped > 0 {
+                        toast(ctx, &scanner_core::tf!(lang, "flip.done", flipped));
+                    }
                     set_status(
                         ctx,
-                        &scanner_core::tf!(lang, "status.scan_done", pages),
+                        &scanner_core::tf!(lang, "status.scan_done", files.len()),
                         false,
                     );
                 }
@@ -2497,36 +3369,101 @@ fn handle_scan_event(ctx: &Ctx, ev: ScanEvent) {
         ScanEvent::Cancelled => {
             ctx.state.borrow_mut().scanning = false;
             ctx.state.borrow_mut().duplex_pass = crate::state::DuplexPass::None;
+            ctx.auto_cancel_sent.set(None);
             set_scanning_ui(ctx, false);
+            // Убираем «шестерёнку» и обновляем счётчик страниц.
+            rebuild_gallery(ctx);
             set_status(ctx, &t(lang, "status.scan_cancelled"), false);
         }
         ScanEvent::Failed { error, .. } => {
             ctx.state.borrow_mut().scanning = false;
             ctx.state.borrow_mut().duplex_pass = crate::state::DuplexPass::None;
+            ctx.auto_cancel_sent.set(None);
             set_scanning_ui(ctx, false);
             // Устройство, не отдавшее скан, помечаем недоступным.
             let selected = ctx.state.borrow().device.clone();
             if let Some(dev) = selected {
                 set_device_status(ctx, &dev.device_name, crate::state::DevStatus::Down);
             }
+            // Страницы, успевшие дойти до диска, показываем (и убираем
+            // «шестерёнку») — иначе после ошибки спиннер крутился вечно.
+            rebuild_gallery(ctx);
             set_status(ctx, &format!("{}: {error}", t(lang, "status.scan_failed")), true);
             scanner_core::config::append_log(&format!("scan failed: {error}"));
         }
     }
 }
 
+/// Дополнить документ страницами из финального списка задания, для которых
+/// событие PageDone не дошло до GUI (планшет его не шлёт вовсе; последняя
+/// страница ADF могла появиться в паузе между опросами; потерянные события).
+/// Файлы, чья проверка на пустоту ещё идёт, пропускаются — они будут
+/// добавлены обработчиком PageChecked. Вызывается ПОСЛЕ конца задания.
+fn reconcile_finished_pages(ctx: &Ctx, files: &[PathBuf]) {
+    let (known, in_flight) = {
+        let st = ctx.state.borrow();
+        let known: std::collections::HashSet<String> = st
+            .pages
+            .iter()
+            .map(|p| p.source.to_string_lossy().into_owned())
+            .collect();
+        let in_flight: std::collections::HashSet<PathBuf> =
+            ctx.pending_blank.borrow().clone();
+        (known, in_flight)
+    };
+    for (i, file) in files.iter().enumerate() {
+        let key = file.to_string_lossy().into_owned();
+        if known.contains(&key) || in_flight.contains(file) {
+            continue;
+        }
+        if !file.exists() {
+            continue;
+        }
+        log::info!("страница {} не получила PageDone — добавляю из финального списка", i + 1);
+        let page = (i + 1) as u32;
+        let skip_blank = ctx.state.borrow().skip_blank;
+        let threshold = ctx.state.borrow().blank_threshold;
+        if skip_blank {
+            ctx.pending_blank.borrow_mut().insert(file.clone());
+            let path = file.clone();
+            let tx = ctx.ui_msg_tx.clone();
+            std::thread::spawn(move || {
+                let blank = scanner_core::imageproc::is_blank_file(&path, threshold)
+                    .unwrap_or(false);
+                tx.send_blocking(UiMsg::PageChecked { page, path, blank }).ok();
+            });
+        } else {
+            add_scanned_page(ctx, page, file.clone());
+        }
+    }
+}
+
 /// Добавить отсканированную страницу в документ и подсветить плитку.
 fn add_scanned_page(ctx: &Ctx, page: u32, path: PathBuf) {
-    {
+    let idx = {
         let mut st = ctx.state.borrow_mut();
         st.pages.push(PageItem {
-            source: path,
+            source: path.clone(),
             edit: Default::default(),
         });
         st.selected = Some(st.pages.len() - 1);
         if st.duplex_pass == crate::state::DuplexPass::Front {
             st.duplex_front_count += 1;
         }
+        st.pages.len() - 1
+    };
+    // Авто-выравнивание: оцениваем перекос в фоне и доворачиваем страницу.
+    if ctx.state.borrow().auto_deskew {
+        let tx = ctx.ui_msg_tx.clone();
+        std::thread::spawn(move || {
+            let angle = scanner_core::imageproc::load(&path)
+                .map(|img| scanner_core::imageproc::detect_skew(&img))
+                .unwrap_or(0.0);
+            // Порог: меньше 0.1° — пересемплирование не оправдано.
+            if angle.abs() >= 0.1 {
+                tx.send_blocking(UiMsg::Deskewed { idx, path, angle }).ok();
+            }
+        });
     }
     rebuild_gallery(ctx);
     let lang = ctx.state.borrow().lang;
@@ -2548,12 +3485,22 @@ fn highlight_last_tile(ctx: &Ctx) {
 fn handle_ui_msg(ctx: &Ctx, msg: UiMsg) {
     let ui = &ctx.ui;
     match msg {
-        UiMsg::ThumbReady { idx, path } => {
+        UiMsg::ThumbReady { idx: _, path } => {
+            let key = path.to_string_lossy().into_owned();
+            // Задание завершено (успехом или нет) — слот снова свободен.
+            ui.thumbs_pending.borrow_mut().remove(&key);
             if let Some(tex) = crate::state::load_texture(&path) {
-                let key = path.to_string_lossy().into_owned();
-                ui.thumbs.borrow_mut().insert(key, tex.clone());
+                ui.thumbs.borrow_mut().insert(key.clone(), tex.clone());
+                // Индекс плитки мог сдвинуться (удаление/перестановка/новая
+                // страница): ищем страницу, для которой рендерился эскиз.
+                let current = {
+                    let st = ctx.state.borrow();
+                    st.pages.iter().position(|p| {
+                        crate::state::edited_cache_path(&p.source, &p.edit, "thumb") == path
+                    })
+                };
                 let pics = ui.pics.borrow();
-                if let Some(pic) = pics.get(idx) {
+                if let Some(pic) = current.and_then(|i| pics.get(i)) {
                     pic.set_paintable(Some(&tex));
                 }
             }
@@ -2581,6 +3528,27 @@ fn handle_ui_msg(ctx: &Ctx, msg: UiMsg) {
             ui.toast.add_toast(adw::Toast::new(&e));
             scanner_core::config::append_log(&e);
         }
+        UiMsg::PurgedBlanks(indices) => {
+            let lang = ctx.state.borrow().lang;
+            {
+                let mut st = ctx.state.borrow_mut();
+                for &i in indices.iter().rev() {
+                    if i < st.pages.len() {
+                        st.pages.remove(i);
+                    }
+                }
+                st.multi_sel.clear();
+                st.selected = None;
+            }
+            rebuild_gallery(ctx);
+            let n = indices.len();
+            let text = if n == 0 {
+                t(lang, "blank.notfound")
+            } else {
+                scanner_core::tf!(lang, "blank.purged", n)
+            };
+            toast(ctx, &text);
+        }
         UiMsg::AutoFixed(results) => {
             let lang = ctx.state.borrow().lang;
             let n = results.len();
@@ -2599,7 +3567,47 @@ fn handle_ui_msg(ctx: &Ctx, msg: UiMsg) {
             rebuild_gallery(ctx);
             toast(ctx, &scanner_core::tf!(lang, "autofix.done", n));
         }
+        UiMsg::Deskewed { idx, path, angle } => {
+            // Авто-выравнивание новой страницы: индекс мог сместиться
+            // (удаление/перестановка), поэтому сверяемся по исходному файлу.
+            let applied = {
+                let mut st = ctx.state.borrow_mut();
+                match st.pages.get_mut(idx) {
+                    Some(p) if p.source == path => {
+                        p.edit.deskew = angle;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if applied {
+                log::info!("auto deskew page {}: {angle:.1}°", idx + 1);
+                rebuild_gallery(ctx);
+            }
+        }
+        UiMsg::DeskewFixed(results) => {
+            let lang = ctx.state.borrow().lang;
+            let n = results.len();
+            {
+                let mut st = ctx.state.borrow_mut();
+                for (idx, angle) in results {
+                    if let Some(page) = st.pages.get_mut(idx) {
+                        page.edit.deskew = angle;
+                    }
+                }
+            }
+            rebuild_gallery(ctx);
+            let text = if n == 0 {
+                t(lang, "deskew.none")
+            } else {
+                scanner_core::tf!(lang, "deskew.done", n)
+            };
+            toast(ctx, &text);
+            set_status(ctx, &text, false);
+        }
         UiMsg::PageChecked { page, path, blank } => {
+            // Проверка завершена — снимаем «в полёте» независимо от исхода.
+            ctx.pending_blank.borrow_mut().remove(&path);
             if blank {
                 // Пустую страницу в документ не добавляем.
                 let lang = ctx.state.borrow().lang;
@@ -2667,10 +3675,7 @@ fn startup_state(ctx: &Ctx) {
 
     // Выбранное устройство: запросить возможности.
     if let Some(dev) = ctx.state.borrow().device.clone() {
-        let id = ctx
-            .worker
-            .request(Request::Capabilities { device: dev.device_name });
-        ctx.pending.borrow_mut().insert(id, Pending::Capabilities);
+        request_caps(ctx, &dev.device_name);
         set_status(ctx, &dev.name, false);
     }
 

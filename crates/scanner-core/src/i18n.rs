@@ -104,6 +104,18 @@ pub fn t(lang: Lang, key: &str) -> String {
         "app.delete" => ("Удалить", "Delete"),
         "app.error" => ("Ошибка", "Error"),
         "app.retry" => ("Повторить", "Retry"),
+        "worker.dead.toast" =>
+            ("Связь с модулем сканирования потеряна — подробности в журнале (Меню → Журнал).",
+             "Lost connection to the scan worker — see the log (Menu → Log)."),
+        "scan.stalled" =>
+            ("Сканирование не отвечает и остановлено. Сканер или сеть недоступны — попробуйте ещё раз.",
+             "Scanning stopped responding and was aborted. The scanner or network is unavailable — please retry."),
+        "scan.stalled.cancel" =>
+            ("Сканирование не отвечает — отменяем…",
+             "Scanning is not responding — cancelling…"),
+        "device.unreachable" =>
+            ("Сканер не отвечает, помечен как недоступный.",
+             "The scanner is not responding, marked as unavailable."),
 
         // --- Устройства ---
         "device.title" => ("Сканер", "Scanner"),
@@ -112,6 +124,7 @@ pub fn t(lang: Lang, key: &str) -> String {
         "device.add" => ("Добавить", "Add"),
         "device.refresh" => ("Обновить список", "Refresh list"),
         "device.searching" => ("Поиск сканеров…", "Searching for scanners…"),
+        "device.checking" => ("Проверка сканера…", "Checking scanner…"),
         "device.usb" => ("USB", "USB"),
         "device.network" => ("Сеть", "Network"),
         "device.unknown" => ("Тип неизвестен", "Unknown type"),
@@ -155,6 +168,7 @@ pub fn t(lang: Lang, key: &str) -> String {
         "opt.mode.lineart" => ("Чёрно-белый", "Black and white"),
         "opt.format" => ("Формат страницы", "Page format"),
         "opt.format.a4" => ("A4", "A4"),
+        "opt.format.a3" => ("A3", "A3"),
         "opt.format.a5" => ("A5", "A5"),
         "opt.format.letter" => ("Letter", "Letter"),
         "opt.format.max" => ("Максимальный", "Maximum"),
@@ -171,6 +185,17 @@ pub fn t(lang: Lang, key: &str) -> String {
         "action.crop" => ("Обрезать", "Crop"),
         "action.enhance" => ("Автоконтраст", "Auto contrast"),
         "action.autofix" => ("Выправить и обрезать", "Straighten & crop"),
+        "action.deskew" => ("Выровнять", "Straighten"),
+        "action.deskew_all" => ("Выровнять все страницы", "Straighten all pages"),
+        "action.deskew_sel" => ("Выровнять выбранные", "Straighten selected"),
+        "action.flip_even" =>
+            ("Развернуть чётные страницы (дуплекс)",
+             "Flip even pages (duplex)"),
+        "deskew.running" => ("Выравнивание страниц…", "Straightening pages…"),
+        "deskew.done" => ("Выровнено страниц: {}", "Straightened {} pages"),
+        "deskew.none" => ("Перекос не обнаружен", "No skew detected"),
+        "flip.done" =>
+            ("Развернуто оборотных страниц: {}", "Flipped {} back pages"),
         "action.move_left" => ("Сдвинуть влево", "Move left"),
         "action.move_right" => ("Сдвинуть вправо", "Move right"),
         "action.more" => ("Ещё действия", "More actions"),
@@ -179,6 +204,22 @@ pub fn t(lang: Lang, key: &str) -> String {
         "action.enhance_all" => ("Автоконтраст всем страницам", "Auto contrast for all pages"),
         "action.autofix_all" => ("Выправить и обрезать все страницы", "Straighten & crop all pages"),
         "action.clear_all" => ("Удалить все страницы", "Remove all pages"),
+
+        // --- Выделение страниц (мультивыбор) ---
+        "sel.count" => ("Выделено: {}", "Selected: {}"),
+        "sel.all" => ("Выбрать все страницы", "Select all pages"),
+        "sel.none" => ("Снять выделение", "Clear selection"),
+        "sel.rotate_left" => ("Повернуть выбранные влево", "Rotate selected left"),
+        "sel.rotate_right" => ("Повернуть выбранные вправо", "Rotate selected right"),
+        "sel.save" => ("Сохранить выбранные", "Save selected"),
+        "sel.delete" => ("Удалить выбранные", "Delete selected"),
+        "sel.deleted" => ("Удалено страниц: {}", "Deleted {} pages"),
+        "sel.empty" => ("Сначала выделите страницы — Ctrl+щелчок по плитке",
+                        "Select pages first — Ctrl+click a tile"),
+        "blank.purge" => ("Убрать пустые страницы", "Remove blank pages"),
+        "blank.purged" => ("Удалено пустых страниц: {}", "Removed {} blank pages"),
+        "blank.notfound" => ("Пустых страниц не найдено", "No blank pages found"),
+        "blank.checking" => ("Поиск пустых страниц…", "Looking for blank pages…"),
 
         // --- Страницы / статус ---
         "pages.empty.title" => ("Пока нет страниц", "No pages yet"),
@@ -265,6 +306,24 @@ pub fn t(lang: Lang, key: &str) -> String {
             ("Экономия размера PDF", "Saves PDF size"),
         "blank.skipped" => ("Пустая страница {} пропущена", "Blank page {} skipped"),
 
+        // --- Авто-обработка после сканирования (0.3) ---
+        "process.deskew" => ("Выравнивать страницы", "Straighten pages"),
+        "process.deskew.subtitle" =>
+            ("Автоматически выпрямлять перекос отсканированных страниц",
+             "Automatically straighten skew of scanned pages"),
+        "process.flip_even" => ("Разворачивать оборотные (дуплекс)", "Flip back sides (duplex)"),
+        "process.flip_even.subtitle" =>
+            ("Поворот чётных страниц на 180° после дуплекс-сканирования",
+             "Rotate even pages 180° after duplex scanning"),
+
+        // --- Сохранение: выбранные или все (0.3) ---
+        "save.ask.title" => ("Сохранить документ", "Save document"),
+        "save.ask.body" =>
+            ("Сохранить выбранные листы или все?",
+             "Save the selected pages or all pages?"),
+        "save.ask.all" => ("Все листы", "All pages"),
+        "save.ask.selected" => ("Только выбранные ({})", "Selected only ({})"),
+
         // --- Предпросмотр устройства (0.2) ---
         "preview.title" => ("Предпросмотр сканера", "Scanner preview"),
         "preview.hint" =>
@@ -310,6 +369,11 @@ pub fn t(lang: Lang, key: &str) -> String {
         "settings.sign_cmd.hint" => ("Плейсхолдеры: {file} {out}", "Placeholders: {file} {out}"),
         "settings.sign_after" => ("Подписывать после экспорта", "Sign after export"),
         "settings.threshold" => ("Порог пустоты, %", "Blank threshold, %"),
+        "settings.process.group" => ("Обработка страниц", "Page processing"),
+        "settings.skip_blank" => ("Исключать пустые страницы", "Skip blank pages"),
+        "settings.skip_blank.subtitle" =>
+            ("Пустые листы не попадут в документ",
+             "Blank sheets are not added to the document"),
         "settings.l10n_folder" => ("Папка переводов", "Translations folder"),
         "settings.l10n.hint" =>
             ("Добавьте <код языка>.json — язык появится без перекомпиляции.",

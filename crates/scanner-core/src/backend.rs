@@ -12,6 +12,13 @@ pub struct DeviceCapabilities {
     pub resolutions: Vec<u32>,
     pub modes: Vec<ScanMode>,
     pub sources: Vec<ScanSource>,
+    /// Сырые значения SANE для режимов (параллельно modes): драйвер может
+    /// ждать «24bit Color» вместо канонического «Color».
+    #[serde(default)]
+    pub mode_names: Vec<String>,
+    /// Сырые значения SANE для источников (параллельно sources).
+    #[serde(default)]
+    pub source_names: Vec<String>,
 }
 
 /// Прогресс в рамках одного задания.
@@ -28,6 +35,11 @@ pub struct TestResult {
     pub ok: bool,
     pub device_name: Option<String>,
     pub message: String,
+    /// Полный URI сканера, если найден (например,
+    /// `escl:http://192.168.1.50:8080/eSCL`) — используется при добавлении
+    /// устройства, чтобы не угадывать порт и путь.
+    #[serde(default)]
+    pub uri: Option<String>,
 }
 
 /// Универсальный интерфейс к сканеру.

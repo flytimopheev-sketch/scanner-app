@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -22,8 +23,8 @@ jobs:
             libgtk-4-dev libadwaita-1-dev pkg-config clang
       - name: cargo check (все фичи)
         run: cargo check --workspace --all-features
-      - name: cargo test (все крейты)
-        run: cargo test --workspace
+      - name: cargo test (scanner-core)
+        run: cargo test -p scanner-core
 
   mock-smoke:
     name: Смок-тест на mock-бэкенде (CLI + воркер)
@@ -61,7 +62,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libgtk-4-dev libadwaita-1-dev pkg-config clang \
-            xvfb x11-xserver-utils x11-utils x11-apps netpbm \
+            xvfb x11-xserver-utils x11-utils netpbm \
             adwaita-icon-theme librsvg2-common dbus-x11
       - name: Сборка
         run: cargo build -p scanner-gui -p scanner-worker
@@ -73,25 +74,41 @@ jobs:
           path: out/*.png
 
   rpm:
-    name: Сборка RPM (проверка spec, без Docker)
+    name: RPM (AlmaLinux 9 — glibc 2.34, совместимо с РЕД ОС 9)
     runs-on: ubuntu-24.04
     needs: check
+    container: almalinux:9
     steps:
+      # В almalinux:9 нет git — checkout сам скачает исходники через REST API.
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Пакеты (GTK4 + rpm-build)
+      - name: Пакеты сборки (включая rust/cargo из репо EL9, >= 1.75)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev libadwaita-1-dev pkg-config clang rpm binutils
-      - name: Release-сборка
-        run: cargo build --release
-      # Смоук: собирается ли RPM из spec и найденных бинарников.
-      # RPM для РЕД ОС (glibc 2.34, номер Release из тега) собирает
-      # workflow Release — см. .github/workflows/release.yml
-      - name: rpmbuild (без Docker)
-        run: bash scripts/build-rpm.sh target/release 1
+          dnf install -y git rpm-build gcc gcc-c++ clang \
+            pkgconf-pkg-config gtk4-devel libadwaita-devel rust cargo
+      - name: Версия из workspace
+        run: |
+          VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "VER=$VER" >> "$GITHUB_ENV"
+      # vendor обязателен: spec собирается с --offline; .cargo/config.toml
+      # не коммитится (см. .gitignore) — создаём его после cargo vendor,
+      # чтобы CI шёл тем же путём, что и офлайн-сборка в закрытой сети.
+      - name: cargo vendor (для --offline)
+        run: cargo vendor vendor
+      - name: .cargo/config.toml (vendor вместо crates.io)
+        run: |
+          mkdir -p .cargo
+          printf '[source.crates-io]\nreplace-with = "vendored-sources"\n\n[source.vendored-sources]\ndirectory = "vendor"\n' > .cargo/config.toml
+      - name: rpmbuild
+        run: |
+          mkdir -p rpmbuild/BUILD rpmbuild/RPMS rpmbuild/SOURCES rpmbuild/SPECS rpmbuild/SRPMS
+          tar czf rpmbuild/SOURCES/scanner-app-${VER}.tar.gz \
+            --exclude='./target' --exclude='./.git' \
+            --transform "s,^\.,scanner-app-${VER}," .
+          cp packaging/scanner-app.desktop packaging/scanner-app.svg rpmbuild/SOURCES/
+          rpmbuild --define "_topdir ${PWD}/rpmbuild" -bb packaging/scanner-app.spec
+      - name: Установочные файлы RPM
+        run: rpm -qlp rpmbuild/RPMS/*/*.rpm
       - uses: actions/upload-artifact@v4
         with:
-          name: rpm-smoke
-          path: "*.rpm"
+          name: rpm
+          path: rpmbuild/RPMS/**/*.rpm

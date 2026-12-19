@@ -56,3 +56,37 @@ pub fn append_log(msg: &str) {
         let _ = writeln!(f, "[{ts}] {msg}");
     }
 }
+
+/// Очистка старых временных сканов: каталоги job-*/preview-*/send-*/cli-*/
+/// sane-cfg-* и файлы кэша edit-* старше max_age. Вызывается при старте GUI;
+/// порог по времени не трогает файлы возможного второго экземпляра приложения.
+pub fn cleanup_tmp(max_age: std::time::Duration) {
+    let dir = tmp_scan_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    let now = std::time::SystemTime::now();
+    for e in entries.filter_map(|e| e.ok()) {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let is_tmp = name.starts_with("job-")
+            || name.starts_with("preview-")
+            || name.starts_with("send-")
+            || name.starts_with("cli-")
+            || name.starts_with("sane-cfg-")
+            || name.starts_with("edit-");
+        if !is_tmp {
+            continue;
+        }
+        let Ok(md) = e.metadata() else { continue };
+        let Ok(modified) = md.modified() else { continue };
+        let old = now.duration_since(modified).map(|d| d > max_age).unwrap_or(false);
+        if !old {
+            continue;
+        }
+        let p = e.path();
+        if p.is_dir() {
+            let _ = std::fs::remove_dir_all(&p);
+        } else {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}

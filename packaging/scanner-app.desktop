@@ -9,7 +9,6 @@ Comment[ru]=Сканирование документов через SANE: USB, 
 Exec=scanner-gui
 Icon=scanner-app
 Terminal=false
-StartupWMClass=scanner-gui
 Categories=Office;Scanning;GTK;
 Keywords=scanner;scan;sane;pdf;сканер;сканирование;
 StartupNotify=true

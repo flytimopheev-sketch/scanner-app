@@ -108,6 +108,7 @@ impl ScanSource {
 #[serde(rename_all = "snake_case")]
 pub enum PageFormat {
     A4,
+    A3,
     A5,
     Letter,
     /// Максимальная область устройства (задаётся возможностями сканера).
@@ -119,15 +120,17 @@ impl PageFormat {
     pub fn size_mm(self) -> (f32, f32) {
         match self {
             PageFormat::A4 => (210.0, 297.0),
+            PageFormat::A3 => (297.0, 420.0),
             PageFormat::A5 => (148.0, 210.0),
             PageFormat::Letter => (215.9, 279.4),
-            PageFormat::Max => (216.0, 297.0), // практический максимум планшета
+            PageFormat::Max => (297.0, 420.0), // A3 — практический максимум планшета
         }
     }
 
     pub fn key(self) -> &'static str {
         match self {
             PageFormat::A4 => "a4",
+            PageFormat::A3 => "a3",
             PageFormat::A5 => "a5",
             PageFormat::Letter => "letter",
             PageFormat::Max => "max",
@@ -137,6 +140,7 @@ impl PageFormat {
     pub fn from_key(s: &str) -> Option<Self> {
         match s {
             "a4" => Some(PageFormat::A4),
+            "a3" => Some(PageFormat::A3),
             "a5" => Some(PageFormat::A5),
             "letter" => Some(PageFormat::Letter),
             "max" => Some(PageFormat::Max),
@@ -144,8 +148,8 @@ impl PageFormat {
         }
     }
 
-    pub fn all() -> [PageFormat; 4] {
-        [PageFormat::A4, PageFormat::A5, PageFormat::Letter, PageFormat::Max]
+    pub fn all() -> [PageFormat; 5] {
+        [PageFormat::A4, PageFormat::A3, PageFormat::A5, PageFormat::Letter, PageFormat::Max]
     }
 }
 

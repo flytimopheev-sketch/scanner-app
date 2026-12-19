@@ -262,6 +262,7 @@ fn main() -> ExitCode {
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let _ = std::fs::create_dir_all(&dir);
         return match backend.preview(&device, 75, &dir) {
             Ok(path) => {
                 let target = PathBuf::from(format!("{}.png", out.display()));
@@ -341,16 +342,15 @@ fn main() -> ExitCode {
         profile: profile_name.unwrap_or_else(|| "Скан".into()),
         device,
     };
-    let out_stem = out
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
     let base_name = match &args.template {
-        // Явный шаблон имеет приоритет.
         Some(t) => naming::expand_template(t, &ctx),
-        // Иначе используем имя файла из --out, если оно задано.
-        None => out_stem
+        // Без --template имя файла берём из --out как есть
+        // (--out /tmp/demo.pdf → demo.pdf; каталог — из --out, не cwd).
+        None => out
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
             .unwrap_or_else(|| naming::expand_template(naming::DEFAULT_TEMPLATE, &ctx)),
     };
     let dir = out
@@ -358,6 +358,10 @@ fn main() -> ExitCode {
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("Ошибка: не удалось создать каталог {}: {e}", dir.display());
+        return ExitCode::FAILURE;
+    }
     // Расширение берём из --out, если задано, иначе — от формата.
     let ext = out
         .extension()

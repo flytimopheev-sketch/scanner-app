@@ -316,3 +316,64 @@ pub fn merge_pdfs(inputs: &[PathBuf], out: &Path) -> Result<()> {
         .map_err(|e| ScannerError::Other(format!("lopdf save: {e}")))?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn make_png(path: &Path, w: u32, h: u32) {
+        let mut img = image::DynamicImage::new_rgb8(w, h).to_rgb8();
+        for x in 0..w.min(200) {
+            for y in 0..h.min(200) {
+                img.put_pixel(x, y, image::Rgb([40, 40, 40]));
+            }
+        }
+        crate::imageproc::save(&image::DynamicImage::ImageRgb8(img), path, 95).unwrap();
+    }
+
+    /// Смешанные форматы в одном PDF (A4, затем A3): размер каждой
+    /// страницы берётся из её изображения — страницы добавляются
+    /// в конец документа без пересортировки.
+    #[test]
+    fn pdf_mixed_page_sizes() {
+        let dir = std::env::temp_dir().join(format!("scan-mixed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a4 = dir.join("a4.png"); // 1240x1754 @ 150 dpi = A4
+        let a3 = dir.join("a3.png"); // 1754x2480 @ 150 dpi = A3
+        make_png(&a4, 1240, 1754);
+        make_png(&a3, 1754, 2480);
+        let out = dir.join("mix.pdf");
+        export_pdf(&[a4, a3], &out, 150, 88).unwrap();
+
+        let doc = lopdf::Document::load(&out).unwrap();
+        let pages = doc.get_pages();
+        assert_eq!(pages.len(), 2, "обе страницы в документе");
+        let mut sizes = Vec::new();
+        for (_, page_id) in &pages {
+            if let Ok(lopdf::Object::Dictionary(d)) = doc.get_object(*page_id) {
+                if let Ok(lopdf::Object::Array(mbox)) = d.get(b"MediaBox") {
+                    let nums: Vec<f64> = mbox
+                        .iter()
+                        .filter_map(|o| match o {
+                            lopdf::Object::Integer(i) => Some(*i as f64),
+                            lopdf::Object::Real(f) => Some(*f as f64),
+                            _ => None,
+                        })
+                        .collect();
+                    sizes.push((nums[2], nums[3]));
+                }
+            }
+        }
+        assert_eq!(sizes.len(), 2);
+        // 1240*72/150 = 595.2 pt (ширина A4), 1754*72/150 = 841.92 pt (высота A4)
+        assert!((sizes[0].0 - 595.2).abs() < 1.0, "A4 width: {:?}", sizes);
+        assert!((sizes[0].1 - 841.92).abs() < 1.0, "A4 height: {:?}", sizes);
+        // 1754*72/150 = 841.92 pt (ширина A3), 2480*72/150 = 1190.4 pt (высота A3)
+        assert!((sizes[1].0 - 841.92).abs() < 1.0, "A3 width: {:?}", sizes);
+        assert!((sizes[1].1 - 1190.4).abs() < 1.0, "A3 height: {:?}", sizes);
+        // Форматы действительно разные
+        assert!((sizes[0].1 - sizes[1].1).abs() > 100.0, "A4 != A3: {:?}", sizes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

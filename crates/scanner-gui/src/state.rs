@@ -72,6 +72,10 @@ pub struct AppState {
     pub options: ScanOptions,
     pub pages: Vec<PageItem>,
     pub selected: Option<usize>,
+    /// Мультивыбор плиток (Ctrl+щелчок): индексы выделенных страниц.
+    pub multi_sel: HashSet<usize>,
+    /// Экспортировать только эти страницы (следующий экспорт из диалога).
+    pub export_only: Option<Vec<usize>>,
     pub scanning: bool,
     pub profiles: Vec<ScanProfile>,
     /// Индекс последнего выбранного устройства (по device_name).
@@ -90,6 +94,12 @@ pub struct AppState {
     pub skip_blank: bool,
     /// Порог пустоты: доля чернил (0.01 = 1 %).
     pub blank_threshold: f32,
+    /// Авто-выравнивание перекоса новых страниц (0.3).
+    pub auto_deskew: bool,
+    /// Авто-разворот чётных страниц на 180° после дуплекс-скана (0.3).
+    pub auto_flip_even: bool,
+    /// Индекс первой страницы текущего задания сканирования.
+    pub job_start: usize,
     /// Предпросмотр устройства выполняется.
     pub previewing: bool,
     /// Наблюдаемая папка: включена и путь.
@@ -127,6 +137,8 @@ impl AppState {
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(0.01)
             .clamp(0.001, 0.05);
+        let auto_deskew = get("auto_deskew").map(|v| v == "1").unwrap_or(false);
+        let auto_flip_even = get("auto_flip_even").map(|v| v == "1").unwrap_or(false);
         let watched_enabled = get("watched_enabled").map(|v| v == "1").unwrap_or(false);
         let watched_dir = get("watched_dir").map(PathBuf::from);
         let name_template = get("name_template")
@@ -144,6 +156,8 @@ impl AppState {
             options: ScanOptions::default(),
             pages: Vec::new(),
             selected: None,
+            multi_sel: HashSet::new(),
+            export_only: None,
             scanning: false,
             profiles,
             last_device_name,
@@ -154,6 +168,9 @@ impl AppState {
             duplex_front_count: 0,
             skip_blank,
             blank_threshold,
+            auto_deskew,
+            auto_flip_even,
+            job_start: 0,
             previewing: false,
             watched_enabled,
             watched_dir,

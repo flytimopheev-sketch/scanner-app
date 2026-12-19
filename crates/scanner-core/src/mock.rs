@@ -110,6 +110,8 @@ impl ScannerBackend for MockBackend {
                 ScanSource::Adf,
                 ScanSource::AdfDuplex,
             ],
+            mode_names: vec!["Color".into(), "Gray".into(), "Lineart".into()],
+            source_names: vec!["Flatbed".into(), "ADF".into(), "ADF Duplex".into()],
         })
     }
 
@@ -161,6 +163,7 @@ impl ScannerBackend for MockBackend {
             ok: true,
             device_name: None,
             message: format!("mock: {address} всегда доступен"),
+            uri: None,
         })
     }
 

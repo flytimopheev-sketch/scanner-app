@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4 as gtk;
+use gtk4::gio;
 use gtk4::glib;
 use libadwaita as adw;
 use adw::prelude::*;
@@ -42,31 +43,6 @@ fn header_close(header: &adw::HeaderBar, dialog: &gtk::Window, label: &str, sugg
     header.pack_end(&btn);
 }
 
-/// Подготовить изображение в фоновом потоке и показать его в `pic`.
-///
-/// `render` выполняется в отдельном потоке и возвращает путь к готовому файлу
-/// (обычно результат `render_thumb`); `after` вызывается уже в главном потоке
-/// вместе с созданной текстурой. Декодирование скана 600 DPI занимает секунды,
-/// поэтому в главном потоке его быть не должно — интерфейс «зависал».
-fn render_into_async(
-    pic: gtk::Picture,
-    render: impl FnOnce() -> Option<std::path::PathBuf> + Send + 'static,
-    after: impl FnOnce(&gtk::gdk::Texture) + 'static,
-) {
-    let (tx, rx) = async_channel::bounded::<Option<std::path::PathBuf>>(1);
-    std::thread::spawn(move || {
-        let _ = tx.send_blocking(render());
-    });
-    glib::spawn_future_local(async move {
-        if let Ok(Some(path)) = rx.recv().await {
-            if let Some(tex) = crate::state::load_texture(&path) {
-                after(&tex);
-                pic.set_paintable(Some(&tex));
-            }
-        }
-    });
-}
-
 /// Ручки виджетов диалога добавления устройства.
 pub struct AddDeviceUi {
     pub dialog: gtk::Window,
@@ -79,6 +55,9 @@ pub struct AddDeviceUi {
     pub save_btn: gtk::Button,
     pub snippet_label: gtk::Label,
     pub spinner: gtk::Spinner,
+    /// Полный URI сканера, найденный при проверке подключения
+    /// (airscan-discover или eSCL-проба) — используется при сохранении.
+    pub found_uri: std::cell::RefCell<Option<String>>,
 }
 
 /// Диалог «Добавить устройство».
@@ -211,6 +190,7 @@ pub fn show_add_device(ctx: &Rc<AppCtx>) -> Rc<AddDeviceUi> {
         save_btn,
         snippet_label,
         spinner,
+        found_uri: std::cell::RefCell::new(None),
     });
 
     // Поиск устройств (тот же запрос, что и в главном окне).
@@ -237,15 +217,27 @@ pub fn show_add_device(ctx: &Rc<AppCtx>) -> Rc<AddDeviceUi> {
             ui.result_label.set_text(&t(lang, "add_device.ip.checking"));
             ui.spinner.start();
             ui.check_btn.set_sensitive(false);
-            let id = ctx
-                .worker
-                .request(scanner_core::Request::TestIp {
-                    address: ip.trim().to_string(),
-                    protocol: Some(proto.to_string()),
-                });
-            ctx.pending
-                .borrow_mut()
-                .insert(id, crate::app::Pending::TestIp(ui.clone()));
+            // Результат предыдущей проверки больше не актуален.
+            *ui.found_uri.borrow_mut() = None;
+            match ctx.worker.request(scanner_core::Request::TestIp {
+                address: ip.trim().to_string(),
+                protocol: Some(proto.to_string()),
+            }) {
+                Some(id) => {
+                    ctx.pending
+                        .borrow_mut()
+                        .insert(id, crate::app::Pending::TestIp(ui.clone()));
+                }
+                None => {
+                    // Воркер не смог принять запрос — не оставляем диалог
+                    // крутить спиннер вечно.
+                    ui.spinner.stop();
+                    ui.check_btn.set_sensitive(true);
+                    ui.save_btn.set_sensitive(false);
+                    ui.result_label
+                        .set_text(&t(ctx.state.borrow().lang, "worker.dead.toast"));
+                }
+            }
         });
     }
 
@@ -325,12 +317,24 @@ fn proto_key(dd: &gtk::DropDown) -> &'static str {
     }
 }
 
-fn update_snippet(ui: &AddDeviceUi, lang: Lang) {
+/// Сниппет airscan.conf: точный URI, если проверка его нашла.
+pub fn update_snippet(ui: &AddDeviceUi, lang: Lang) {
     let ip = ui.ip_entry.text().trim().to_string();
     let name = ui.name_entry.text().trim().to_string();
     let alias = if name.is_empty() { "Office MFP" } else { &name };
     let port = ip.split_once(':').map(|(_, p)| p.to_string()).unwrap_or_else(|| "8080".into());
     let host = ip.split(':').next().unwrap_or(&ip).to_string();
+    // Если проверка подключения нашла точный URI — показываем его;
+    // пользователь может вставить URI прямо в поле IP — тогда он и есть URI.
+    let discovered = ui.found_uri.borrow().clone().or_else(|| {
+        if ip.starts_with("escl:") || ip.starts_with("wsd:") || ip.starts_with("http://") {
+            Some(ip.clone())
+        } else {
+            None
+        }
+    });
+    let uri_line =
+        discovered.unwrap_or_else(|| format!("escl:http://{host}:{port}"));
     let text = if ip.is_empty() {
         format!(
             "# {}: /etc/sane.d/airscan.conf\ndevice \"{alias}\" {{\n    uri = \"escl:http://192.168.1.50:8080\"\n}}",
@@ -338,7 +342,7 @@ fn update_snippet(ui: &AddDeviceUi, lang: Lang) {
         )
     } else {
         format!(
-            "device \"{alias}\" {{\n    uri = \"escl:http://{host}:{port}\"\n}}"
+            "device \"{alias}\" {{\n    uri = \"{uri_line}\"\n}}"
         )
     };
     ui.snippet_label.set_text(&text);
@@ -352,11 +356,50 @@ fn save_manual_device(ctx: &Rc<AppCtx>, ui: &AddDeviceUi) {
     if raw.is_empty() {
         return;
     }
-    let (host, port) = match raw.split_once(':') {
-        Some((h, p)) => (h.to_string(), p.to_string()),
-        None => (raw.clone(), "8080".to_string()),
+    // Поле IP принимает: IP, IP:порт или полный URI (escl:http://IP:80/eSCL),
+    // вставленный прямо из вывода airscan-discover.
+    let pasted_uri = if raw.starts_with("escl:") || raw.starts_with("wsd:") || raw.starts_with("http://") || raw.starts_with("https://") {
+        Some(raw.clone())
+    } else {
+        None
     };
-    let proto = proto_key(&ui.dd_proto).to_string();
+    let authority = match &pasted_uri {
+        Some(uri) => uri
+            .split("://")
+            .nth(1)
+            .unwrap_or(uri)
+            .split('/')
+            .next()
+            .unwrap_or(uri)
+            .to_string(),
+        None => raw.clone(),
+    };
+    let (host, port) = match pasted_uri {
+        Some(_) => match authority.split_once(':') {
+            Some((h, p)) => (h.to_string(), p.to_string()),
+            None => (authority.clone(), "80".to_string()),
+        },
+        None => match raw.split_once(':') {
+            Some((h, p)) => (h.to_string(), p.to_string()),
+            None => (raw.clone(), "8080".to_string()),
+        },
+    };
+    // URI, найденный проверкой подключения (airscan-discover или eSCL-проба):
+    // сохраняем его — тогда scanimage использует точный порт и путь, а не
+    // догадку «IP:8080», которая и давала ошибку «Invalid argument».
+    let found_uri = if pasted_uri.is_some() {
+        pasted_uri.clone()
+    } else {
+        ui.found_uri.borrow().clone()
+    };
+    let mut proto = proto_key(&ui.dd_proto).to_string();
+    if let Some(uri) = &found_uri {
+        if uri.starts_with("wsd") {
+            proto = "wsd".into();
+        } else if uri.starts_with("escl") {
+            proto = "escl".into();
+        }
+    }
     let proto_uri = if proto == "wsd" { "wsd" } else { "escl" };
     let name_text = ui.name_entry.text().trim().to_string();
     let display = if name_text.is_empty() {
@@ -365,7 +408,11 @@ fn save_manual_device(ctx: &Rc<AppCtx>, ui: &AddDeviceUi) {
         name_text.clone()
     };
 
-    let device_name = format!("manual|{proto_uri}|{host}|{port}|{display}");
+    // Шестое поле — полный URI (необязательное, понимается scanner-core).
+    let device_name = match &found_uri {
+        Some(uri) => format!("manual|{proto_uri}|{host}|{port}|{display}|{uri}"),
+        None => format!("manual|{proto_uri}|{host}|{port}|{display}"),
+    };
     let dev = ScannerDevice {
         id: short_id(&device_name),
         name: display.clone(),
@@ -374,7 +421,7 @@ fn save_manual_device(ctx: &Rc<AppCtx>, ui: &AddDeviceUi) {
         kind: DeviceKind::Network,
         backend: "airscan".into(),
         device_name,
-        address: Some(format!("{host}:{port}")),
+        address: found_uri.clone().or(Some(format!("{host}:{port}"))),
         protocol: Some(proto_uri.to_string()),
     };
 
@@ -561,25 +608,27 @@ pub fn show_crop(ctx: &Rc<AppCtx>) {
     let vals = Rc::new(RefCell::new([0.0f64, 0.0f64, 0.0f64, 0.0f64]));
     let aspect = Rc::new(RefCell::new(210.0f64 / 297.0f64));
 
-    // Превью (поворот и фильтр применяем, обрезку — нет). Рендер идёт в
-    // фоновом потоке, диалог при этом открывается мгновенно.
+    // Загрузить превью (применяем поворот/фильтр, но без обрезки).
+    // Рендер — в пуле потоков: декод исходника на главном потоке замораживал
+    // окно на время обработки всего кадра.
     {
+        let pic = pic.clone();
+        let aspect = aspect.clone();
         let src = page.source.clone();
         let mut preview_edit = page.edit;
         preview_edit.crop = None;
-        let aspect = aspect.clone();
-        render_into_async(
-            pic.clone(),
-            move || {
-                let path = edited_cache_path(&src, &preview_edit, "crop");
-                render_thumb(&src, &preview_edit, &path).is_ok().then_some(path)
-            },
-            move |tex| {
-                if tex.height() > 0 {
-                    *aspect.borrow_mut() = tex.width() as f64 / tex.height() as f64;
+        glib::spawn_future_local(async move {
+            let path = edited_cache_path(&src, &preview_edit, "crop");
+            let task_path = path.clone();
+            let rendered = gio::spawn_blocking(move || render_thumb(&src, &preview_edit, &task_path)).await;
+            if rendered.is_ok() {
+                if let Some(tex) = crate::state::load_texture(&path) {
+                    let a = tex.width() as f64 / tex.height() as f64;
+                    *aspect.borrow_mut() = a;
+                    pic.set_paintable(Some(&tex));
                 }
-            },
-        );
+            }
+        });
     }
 
     // Геометрия изображения внутри виджета (letterbox) — общая для
@@ -916,18 +965,23 @@ pub fn show_preview(ctx: &Rc<AppCtx>) {
     pic.set_can_shrink(true);
     content.append(&pic);
 
-    // Рендер в фоновом потоке: окно открывается мгновенно, UI не замирает.
+    // Рендерим в пуле потоков, результат — в главный цикл. Раньше декодировали
+    // большой TIFF прямо на главном потоке (отложенным таймером) — окно
+    // полностью замерзало на десятки секунд (A3/600 DPI — сотни мегабайт).
     {
         let src = page.source.clone();
         let edit = page.edit;
-        render_into_async(
-            pic.clone(),
-            move || {
-                let path = edited_cache_path(&src, &edit, "preview");
-                render_thumb(&src, &edit, &path).is_ok().then_some(path)
-            },
-            |_| {},
-        );
+        let pic = pic.clone();
+        glib::spawn_future_local(async move {
+            let path = edited_cache_path(&src, &edit, "preview");
+            let task_path = path.clone();
+            let rendered = gio::spawn_blocking(move || render_thumb(&src, &edit, &task_path)).await;
+            if rendered.is_ok() {
+                if let Some(tex) = crate::state::load_texture(&path) {
+                    pic.set_paintable(Some(&tex));
+                }
+            }
+        });
     }
 
     dialog.present();
@@ -1339,6 +1393,66 @@ pub fn show_settings(ctx: &Rc<AppCtx>) {
             ctx.state.borrow_mut().blank_threshold = v;
             ctx.state.borrow_mut().set_setting("blank_threshold", &v.to_string());
         });
+    }
+
+    // --- Обработка страниц: пропуск пустых, выравнивание, дуплекс-разворот ---
+    {
+        let group = adw::PreferencesGroup::new();
+        group.set_title(&t(lang, "settings.process.group"));
+
+        let sw_blank = adw::SwitchRow::new();
+        sw_blank.set_title(&t(lang, "settings.skip_blank"));
+        sw_blank.set_subtitle(&t(lang, "settings.skip_blank.subtitle"));
+
+        let sw_deskew = adw::SwitchRow::new();
+        sw_deskew.set_title(&t(lang, "process.deskew"));
+        sw_deskew.set_subtitle(&t(lang, "process.deskew.subtitle"));
+
+        let sw_flip = adw::SwitchRow::new();
+        sw_flip.set_title(&t(lang, "process.flip_even"));
+        sw_flip.set_subtitle(&t(lang, "process.flip_even.subtitle"));
+
+        {
+            let st = ctx.state.borrow();
+            sw_blank.set_active(st.skip_blank);
+            sw_deskew.set_active(st.auto_deskew);
+            sw_flip.set_active(st.auto_flip_even);
+        }
+        group.add(&sw_blank);
+        group.add(&sw_deskew);
+        group.add(&sw_flip);
+        content.append(&group);
+
+        // Переключатели синхронизированы с боковой панелью: при изменении
+        // здесь обновляем и дубль на главном окне (его обработчик повторно
+        // сохранит то же значение — это безвредно).
+        {
+            let ctx = ctx.clone();
+            sw_blank.connect_active_notify(move |sw| {
+                let on = sw.is_active();
+                ctx.state.borrow_mut().skip_blank = on;
+                ctx.state.borrow_mut().set_setting("skip_blank", if on { "1" } else { "0" });
+                ctx.ui.sw_blank.set_active(on);
+            });
+        }
+        {
+            let ctx = ctx.clone();
+            sw_deskew.connect_active_notify(move |sw| {
+                let on = sw.is_active();
+                ctx.state.borrow_mut().auto_deskew = on;
+                ctx.state.borrow_mut().set_setting("auto_deskew", if on { "1" } else { "0" });
+                ctx.ui.sw_deskew.set_active(on);
+            });
+        }
+        {
+            let ctx = ctx.clone();
+            sw_flip.connect_active_notify(move |sw| {
+                let on = sw.is_active();
+                ctx.state.borrow_mut().auto_flip_even = on;
+                ctx.state.borrow_mut().set_setting("auto_flip_even", if on { "1" } else { "0" });
+                ctx.ui.sw_flip_even.set_active(on);
+            });
+        }
     }
 
     // --- Команда подписи (ГОСТ) ---

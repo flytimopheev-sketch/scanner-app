@@ -48,9 +48,15 @@ GUI никогда не обращается к SANE напрямую — как
 - **Обработка (0.2)**: **ручной дуплекс** «лицевая/оборотная» — сканируете
   лицевые стороны, приложение просит перевернуть стоп, сканируете оборотные
   и само переплетает страницы в правильном порядке; **автопропуск пустых
-  страниц** с настраиваемым порогом (экономия размера PDF); предпросмотр
+  страниц** с настраиваемым порогом (экономия размера PDF) и кнопка
+  «Убрать пустые страницы» для уже отсканированного документа; предпросмотр
   планшета в низком DPI (75) — картинка показывается в диалоге и **не
-  попадает в документ**.
+  попадает в документ**; **смешанные форматы** — отсканировали А4,
+  затем А3: страницы добавляются в конец документа, PDF сохраняется
+  по фактическим размерам каждой страницы.
+- **Мультивыбор страниц (0.2)**: Ctrl+щелчок по плиткам (или Ctrl+A —
+  выбрать все) — панель «Выделено: N»: **удалить**, **сохранить**
+  и **повернуть** выбранные; выделенные плитки помечаются бейджем.
 - **Интерфейс (0.2)**: drag&drop переупорядочивание страниц прямо в галерее
   (кнопки ← → тоже работают), интерактивная обрезка ручками по углам рамки
   (слайдеры — для точной подстройки), живая плитка-заглушка с пульсацией
@@ -66,7 +72,8 @@ GUI никогда не обращается к SANE напрямую — как
   появляющиеся в выбранной папке (запись МФУ напрямую), автоматически
   попадают в документ.
 - **Прочее**: импорт готовых изображений кнопкой или **перетаскиванием файлов в окно**, горячие
-  клавиши (Ctrl+O, Ctrl+S, Ctrl+Enter, Ctrl+R, Delete, F5), журнал ошибок,
+  клавиши (Ctrl+O, Ctrl+S, Ctrl+Enter, Ctrl+R, Delete, F5, Ctrl+A — выделить все,
+  Ctrl+Shift+A — снять выделение, Ctrl+Shift+Delete — удалить выбранные), журнал ошибок,
   интерфейс на русском и английском (переключатель в настройках), светлая/тёмная тема,
   мягкая современная тема оформления, **консольный режим scanner-cli** (см. ниже).
 
@@ -120,11 +127,9 @@ scanner-app/
 │   ├── scanner-worker/        # отдельный процесс: JSON-lines stdin/stdout
 │   ├── scanner-gui/           # GTK4/libadwaita: окно, диалоги, тема
 │   └── scanner-cli/           # консольный режим для скриптов и CI
-├── .github/workflows/ci.yml   # CI: check/test/smoke/скриншоты/RPM-смоук
-├── .github/workflows/release.yml # Release: RPM (glibc 2.34) + GitHub Release
+├── .github/workflows/ci.yml   # CI: check/test/smoke/скриншоты/RPM
 ├── .gitlab-ci.yml             # тот же конвейер для GitLab CE
 ├── scripts/screenshots.sh     # скриншот-сценарий одной командой
-├── scripts/build-rpm.sh       # сборка RPM без Docker (rpmbuild)
 ├── data/schema.sql            # схема SQLite (справочно)
 └── packaging/
     ├── scanner-app.spec       # RPM-пакет для РЕД ОС
@@ -149,27 +154,6 @@ sudo dnf install rust cargo clang gtk4-devel libadwaita-devel \
 Бинарники появятся в `target/release/`: `scanner-gui` и `scanner-worker`
 (воркер ищется рядом с GUI, затем в `PATH`).
 
-### RPM-пакет (РЕД ОС, офлайн-установка)
-
-RPM собирается обычным `rpmbuild` — **без Docker**:
-
-```bash
-sudo dnf install rpm-build
-./packaging/build.sh --release          # бинарники в target/release
-scripts/build-rpm.sh target/release 9   # 9 — номер Release (тег v0.2.0-9)
-sudo rpm -Uvh scanner-app-0.2.0-9.x86_64.rpm
-```
-
-Скрипт печатает метаданные пакета и максимальные версии символов glibc/glib,
-которые требуют бинарники (важно для офлайн-установки на РЕД ОС).
-
-Готовые RPM публикуются в GitHub Releases: workflow
-`.github/workflows/release.yml` собирает бинарники под glibc 2.34
-(РЕД ОС 8 / RHEL 9) через `cargo-zigbuild` прямо на GitHub-раннере (без
-Docker) и прикладывает к релизу `scanner-app-<версия>-<N>.x86_64.rpm`
-вместе с `SHA256SUMS`. Запуск — пушем тега `v0.2.0-N` или вручную
-(Actions → Release → Run workflow, номер Release можно задать явно).
-
 ### Debian / Ubuntu
 
 ```bash
@@ -177,6 +161,61 @@ sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev \
                  sane-utils sane-airscan ipp-usb
 cargo build --release
 ```
+
+### Закрытая сеть (без интернета)
+
+Все зависимости crates.io лежат в `vendor/` (197 крейтов), `.cargo/config.toml`
+перенаправляет cargo на них — сборка выполняется командой
+`cargo build --release --offline` без доступа в сеть. Подробная инструкция
+для РЕД ОС (пакеты, офлайн-установка Rust, RPM, зеркало registry):
+см. **[OFFLINE_BUILD.md](OFFLINE_BUILD.md)**.
+
+### RPM через GitHub Actions
+
+RPM-пакет собирается в CI на каждом push/PR (или вручную: вкладка
+**Actions → CI → Run workflow**). Джоб `rpm` работает в контейнере
+**AlmaLinux 9** — его glibc 2.34 совпадает с РЕД ОС 9, поэтому собранный
+пакет запускается на РЕД ОС без пересборки (джоб на Fedora был бы
+слишком свежим по glibc). Порядок в CI: зависимости из репо EL9
+(`gtk4-devel`, `libadwaita-devel`, `rust`/`cargo` ≥ 1.75) → `cargo vendor`
+(чтобы собрать тем же `--offline`-путём, что и в закрытой сети) →
+tarball с `vendor/` → `rpmbuild -bb packaging/scanner-app.spec`.
+Готовый файл скачивается из артефактов джобы (`rpm-…`) и ставится:
+
+```bash
+sudo dnf install ./scanner-app-0.2.1-1.x86_64.rpm
+```
+
+Для РЕД ОС 8 (glibc 2.28) пакет с GitHub не подойдёт — собирайте локально
+из офлайн-архива (`rpmbuild -bb packaging/scanner-app.spec` после
+`dnf builddep packaging/scanner-app.spec`).
+
+### Публикация в GitHub
+
+1. Создайте пустой репозиторий на github.com (например `USER/scanner-app`).
+2. Из корня проекта:
+
+   ```bash
+   ./publish.sh https://github.com/USER/scanner-app.git
+   ```
+
+   Скрипт делает первый коммит, пушит `main`, ставит тег `v0.2.1` и пушит
+   его. Для приватного репозитория понадобится PAT-токен (права `repo` +
+   `workflow`) или SSH-ключ — варианты аутентификации описаны в шапке
+   скрипта. Альтернатива — обычный `git init / add / commit / remote add /
+   push`.
+
+3. Дальше всё автоматически:
+   - **CI** (`.github/workflows/ci.yml`) на каждый push: check + тесты,
+     смоки на mock, скриншоты, RPM (артефакт джобы `rpm`);
+   - **Release** (`.github/workflows/release.yml`) по тегу `v*`: собирает
+     RPM и офлайн-архив `scanner-app-<версия>-offline.tar.gz` (исходники +
+     `vendor/`, для закрытой сети) и прикрепляет их к GitHub Release.
+
+Из git-клона проект собирается обычным `cargo build --release` (интернет
+нужен один раз, чтобы cargo скачал крейты). Для подготовки офлайн-комплекта
+из клона: `./packaging/vendor.sh` — создаст `vendor/` и `.cargo/config.toml`;
+эти пути в git не хранятся (см. `.gitignore`), но входят в офлайн-архив.
 
 ### Прямой FFI к libsane (версия 2)
 

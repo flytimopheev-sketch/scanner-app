@@ -13,6 +13,38 @@
 @define-color sidebar_bg_color #eef2f9;
 @define-color thumbnail_bg_color #f1f4fa;
 
+/* Цвета текста и стандартная палитра libadwaita — фиксируем ЦЕЛИКОМ,
+   чтобы патченные системные темы (РЕД ОС и др.) не делали подписи
+   невидимыми: на наших светлых фонах всегда тёмный текст. */
+@define-color window_fg_color #2d3140;
+@define-color view_fg_color #2d3140;
+@define-color card_fg_color #2d3140;
+@define-color dialog_fg_color #2d3140;
+@define-color popover_fg_color #2d3140;
+@define-color sidebar_fg_color #2d3140;
+@define-color secondary_sidebar_bg_color #eef2f9;
+@define-color secondary_sidebar_fg_color #2d3140;
+@define-color secondary_sidebar_backdrop_color #e9edf6;
+@define-color thumbnail_fg_color #2d3140;
+@define-color headerbar_bg_color #f4f7fd;
+@define-color headerbar_fg_color #2d3140;
+@define-color headerbar_border_color rgba(35, 45, 70, 0.14);
+@define-color headerbar_backdrop_color #eef1f8;
+@define-color headerbar_shade_color rgba(35, 45, 70, 0.12);
+@define-color headerbar_darker_shade_color rgba(35, 45, 70, 0.18);
+@define-color card_shade_color rgba(35, 45, 70, 0.10);
+@define-color dialog_bg_color #ffffff;
+@define-color sidebar_backdrop_color #e9edf6;
+@define-color success_bg_color #4ca768;
+@define-color success_color #3d8f57;
+@define-color success_fg_color #ffffff;
+@define-color warning_bg_color #e8b84b;
+@define-color warning_color #a8811f;
+@define-color warning_fg_color #2d3140;
+@define-color error_bg_color #d95d5d;
+@define-color error_color #c25b5b;
+@define-color error_fg_color #ffffff;
+
 /* Палитра поверхностей и текста */
 @define-color window_grad_top #f7f9fd;
 @define-color window_grad_bottom #eef2fa;
@@ -26,12 +58,6 @@
 @define-color icon_subtle #b6c4de;
 @define-color danger_color #c25b5b;
 @define-color tile_picture_bg #ffffff;
-
-/* Явные цвета текста. На части систем (сторонняя тема GTK) унаследованный
-   цвет текста оказывается светлым — заголовки строк, значения выпадающих
-   списков и подписи плоских кнопок пропадают на светлой палитре приложения. */
-@define-color fg_strong #2a3142;
-@define-color fg_soft #5a6b8c;
 
 /* Свечения и тени */
 @define-color shadow_tint_rgba rgba(84, 105, 160, 0.10);
@@ -85,6 +111,26 @@ window {
   border-color: @accent_bg_color;
   box-shadow: 0 0 0 3px @accent_glow_rgba,
               0 4px 14px @shadow_tint_rgba;
+}
+
+/* Страница, вошедшая в мультивыбор (Ctrl+щелчок). */
+.page-tile-multi {
+  border-color: @accent_bg_color;
+  box-shadow: 0 0 0 2px @accent_bg_color,
+              0 4px 14px @shadow_tint_rgba;
+}
+
+.sel-badge {
+  background: @accent_bg_color;
+  color: @accent_fg_color;
+  border-radius: 9999px;
+  padding: 4px;
+}
+
+.sel-count {
+  font-weight: 700;
+  color: @accent_color;
+  margin-right: 4px;
 }
 
 .page-tile image, .page-tile picture {
@@ -204,28 +250,10 @@ progressbar {
   color: @text_muted;
 }
 
-/* Плитка «идёт сканирование» (0.2) */
+/* --- Плитка «идёт сканирование» (0.2) --- */
 .page-tile-scanning {
   border: 2px dashed @accent_bg_color;
   background: @thumbnail_bg_color;
-}
-
-/* --- Явные цвета текста внутренних надписей --- */
-.sidebar label,
-row label,
-dropdown button label,
-button.flat label {
-  color: @fg_strong;
-}
-
-row label.subtitle {
-  color: @fg_soft;
-}
-
-/* Кнопка «Прервать»: сторонняя тема может оставить текст без фона. */
-button.pill.destructive-action {
-  background: @danger_color;
-  color: #ffffff;
 }
 
 @keyframes scanning-pulse {

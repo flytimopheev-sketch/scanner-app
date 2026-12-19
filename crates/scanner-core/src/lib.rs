@@ -114,6 +114,30 @@ Options specific to device `airscan:e0:Brother MFC-L2750DW':
     }
 
     #[test]
+    fn page_format_a3_roundtrip() {
+        use crate::options::PageFormat;
+        assert_eq!(PageFormat::all().len(), 5);
+        let a3 = PageFormat::from_key("a3").expect("a3 key");
+        assert_eq!(a3, PageFormat::A3);
+        assert_eq!(a3.key(), "a3");
+        let (w, h) = a3.size_mm();
+        assert_eq!((w, h), (297.0, 420.0));
+        // Порядок списков выпадающего меню: A4, A3, A5, Letter, Max.
+        let keys: Vec<&str> = PageFormat::all().iter().map(|f| f.key()).collect();
+        assert_eq!(keys, vec!["a4", "a3", "a5", "letter", "max"]);
+    }
+
+    #[test]
+    fn rotation_180_flips_twice_to_identity() {
+        use crate::imageproc::Rotation;
+        for r in [Rotation::Deg0, Rotation::Deg90, Rotation::Deg180, Rotation::Deg270] {
+            assert_eq!(r.rotated_180().rotated_180(), r);
+        }
+        assert_eq!(Rotation::Deg0.rotated_180(), Rotation::Deg180);
+        assert_eq!(Rotation::Deg90.rotated_180(), Rotation::Deg270);
+    }
+
+    #[test]
     fn imageproc_edit_pipeline() {
         let img = image::DynamicImage::new_rgb8(100, 200);
         let edited = crate::imageproc::apply_edit(

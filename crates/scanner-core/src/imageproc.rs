@@ -32,6 +32,16 @@ impl Rotation {
     pub fn next_ccw(self) -> Self {
         self.next_cw().next_cw().next_cw()
     }
+
+    /// Разворот на 180° (для оборотных сторон дуплексных листов).
+    pub fn rotated_180(self) -> Self {
+        match self {
+            Rotation::Deg0 => Rotation::Deg180,
+            Rotation::Deg90 => Rotation::Deg270,
+            Rotation::Deg180 => Rotation::Deg0,
+            Rotation::Deg270 => Rotation::Deg90,
+        }
+    }
 }
 
 impl Default for Rotation {
@@ -59,6 +69,34 @@ impl CropRect {
     pub fn is_empty(&self) -> bool {
         self.left <= 0.001 && self.top <= 0.001 && self.right <= 0.001 && self.bottom <= 0.001
     }
+
+    /// Повернуть рамку обрезки вместе с изображением.
+    ///
+    /// Рамка хранится в долях сторон, поэтому при повороте страницы её нужно
+    /// пересчитать — иначе после поворота обрезка «срежет» другой угол
+    /// (пользователь видит это как «при повороте изображение режется»).
+    ///
+    /// `quarter_turns_cw` — сколько раз повернуть на 90° по часовой стрелке.
+    pub fn rotated(self, quarter_turns_cw: u32) -> Self {
+        let mut c = self;
+        for _ in 0..(quarter_turns_cw % 4) {
+            // Поворот на 90° CW: левый край -> верхний, верхний -> правый,
+            // правый -> нижний, нижний -> левый.
+            c = CropRect {
+                left: c.bottom,
+                top: c.left,
+                right: c.top,
+                bottom: c.right,
+            };
+        }
+        c
+    }
+}
+
+/// Поворот рамки при смене угла `from` -> `to` (кратные 90°).
+pub fn rotate_crop_rect(crop: CropRect, from: Rotation, to: Rotation) -> CropRect {
+    let turns = (to as i32 - from as i32).rem_euclid(4) as u32;
+    crop.rotated(turns)
 }
 
 /// Правки конкретной страницы.
@@ -379,6 +417,33 @@ pub fn apply_crop(img: image::DynamicImage, crop: &CropRect) -> image::DynamicIm
     img.crop_imm(x, y, cw, ch)
 }
 
+/// Геометрическая обрезка до целевого размера в пикселях.
+///
+/// Используется, когда сканер вернул область больше выбранного формата
+/// (например, выбран A4, а драйвер отдал всё стекло).
+///
+/// * `anchor_top_left = true` — кадр берётся от левого верхнего угла
+///   (планшет: документ кладут к угловой метке стекла);
+/// * `anchor_top_left = false` — по центру (податчик: лист идёт по центру окна).
+///
+/// Если изображение уже не больше цели, возвращается как есть.
+pub fn crop_to_px(
+    img: image::DynamicImage,
+    target_w: u32,
+    target_h: u32,
+    anchor_top_left: bool,
+) -> image::DynamicImage {
+    let (w, h) = (img.width(), img.height());
+    if target_w == 0 || target_h == 0 || w <= target_w && h <= target_h {
+        return img;
+    }
+    let cw = w.min(target_w);
+    let ch = h.min(target_h);
+    let x = if anchor_top_left { 0 } else { (w - cw) / 2 };
+    let y = if anchor_top_left { 0 } else { (h - ch) / 2 };
+    img.crop_imm(x, y, cw, ch)
+}
+
 /// Автоконтраст: растяжка яркостной гистограммы по перцентилям 1%..99%.
 pub fn auto_contrast(img: &image::DynamicImage) -> image::DynamicImage {
     let rgb = img.to_rgb8();
@@ -517,4 +582,77 @@ pub fn is_blank(img: &image::DynamicImage, threshold: f32) -> bool {
 /// Быстрая проверка страницы на диске: пустая ли она.
 pub fn is_blank_file(path: &Path, threshold: f32) -> Result<bool> {
     Ok(is_blank(&load(path)?, threshold))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(l: f32, t: f32, r: f32, b: f32) -> CropRect {
+        CropRect { left: l, top: t, right: r, bottom: b }
+    }
+
+    fn close(a: CropRect, b: CropRect) -> bool {
+        [a.left - b.left, a.top - b.top, a.right - b.right, a.bottom - b.bottom]
+            .iter()
+            .all(|d| d.abs() < 1e-5)
+    }
+
+    /// Левая половина кадра при повороте на 90° CW становится верхней.
+    #[test]
+    fn crop_rotate_90cw_left_half_becomes_top() {
+        let r = rect(0.0, 0.0, 0.5, 0.0).rotated(1);
+        assert!(close(r, rect(0.0, 0.0, 0.0, 0.5)), "got {r:?}");
+    }
+
+    /// Полный цикл из четырёх поворотов возвращает исходную рамку.
+    #[test]
+    fn crop_rotate_full_cycle_identity() {
+        let r = rect(0.1, 0.2, 0.3, 0.4);
+        let c = r.rotated(1).rotated(1).rotated(1).rotated(1);
+        assert!(close(c, r));
+        // Против часовой тоже замыкается.
+        let ccw = r.rotated(3).rotated(1);
+        assert!(close(ccw, r));
+    }
+
+    /// rotate_crop_rect: Deg0 -> Deg270 эквивалентно трём поворотам CW.
+    #[test]
+    fn rotate_crop_rect_from_to() {
+        let r = rect(0.1, 0.2, 0.3, 0.4);
+        let via_fn = rotate_crop_rect(r, Rotation::Deg0, Rotation::Deg270);
+        assert!(close(via_fn, r.rotated(3)));
+        assert!(close(rotate_crop_rect(r, Rotation::Deg90, Rotation::Deg90), r));
+        assert!(close(rotate_crop_rect(r, Rotation::Deg0, Rotation::Deg0), r));
+    }
+
+    /// Обрезка до пикселей: планшет — от угла, податчик — по центру.
+    #[test]
+    fn crop_to_px_anchors() {
+        let img = image::DynamicImage::new_rgb8(1000, 800);
+        // Цель больше — без изменений.
+        let same = crop_to_px(img.clone(), 1200, 900, true);
+        assert_eq!((same.width(), same.height()), (1000, 800));
+        // От левого верхнего угла.
+        let tl = crop_to_px(img.clone(), 500, 400, true);
+        assert_eq!((tl.width(), tl.height()), (500, 400));
+        // По центру: 800x600 из 1000x800 -> (100, 100).
+        let c = crop_to_px(img, 800, 600, false);
+        assert_eq!((c.width(), c.height()), (800, 600));
+    }
+
+    /// Сценарий пользователя: обрезка по A4 при 300 DPI не трогает кадр
+    /// точного размера и режет кадр «на всё стекло».
+    #[test]
+    fn crop_to_px_a4_at_300dpi() {
+        let a4_w = (210.0f32 / 25.4f32 * 300.0).round() as u32; // 2480
+        let a4_h = (297.0f32 / 25.4f32 * 300.0).round() as u32; // 3508
+        let exact = image::DynamicImage::new_rgb8(a4_w, a4_h);
+        let out = crop_to_px(exact, a4_w, a4_h, true);
+        assert_eq!((out.width(), out.height()), (a4_w, a4_h));
+
+        let big = image::DynamicImage::new_rgb8(2551, 4205); // Letter x A3 стекло
+        let out = crop_to_px(big, a4_w, a4_h, true);
+        assert_eq!((out.width(), out.height()), (a4_w, a4_h));
+    }
 }
