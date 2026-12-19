@@ -22,6 +22,9 @@
 ### 2. Компилятор и системные библиотеки (из репо РЕД ОС или RPM)
 
 ```bash
+# libadwaita-devel в EL9 / РЕД ОС 9 лежит в репозитории CRB:
+sudo dnf install dnf-plugins-core
+sudo dnf config-manager --set-enabled crb
 sudo dnf install gcc gcc-c++ clang pkgconf-pkg-config make \
                  gtk4-devel libadwaita-devel \
                  sane-backends sane-airscan ipp-usb

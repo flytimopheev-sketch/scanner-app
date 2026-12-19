@@ -18,6 +18,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Пакеты сборки (rust/cargo из репо EL9, >= 1.75)
         run: |
+          dnf install -y dnf-plugins-core
+          # libadwaita-devel и другие GUI devel-пакеты лежат в CRB:
+          # без включённого crb dnf отвечает «No match for argument: libadwaita-devel».
+          dnf config-manager --set-enabled crb
           dnf install -y git rpm-build gcc gcc-c++ clang \
             pkgconf-pkg-config gtk4-devel libadwaita-devel rust cargo
       - name: Версия из workspace

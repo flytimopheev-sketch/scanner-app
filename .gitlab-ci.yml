@@ -62,7 +62,8 @@ rpm:
   stage: package
   image: fedora:latest
   script:
-    - dnf install -y rpm-build rust cargo clang gtk4-devel libadwaita-devel
+    # Глоуб на случай разницы имён (Fedora: libadwaita1-devel, EL9: libadwaita-devel)
+    - dnf install -y rpm-build rust cargo clang gtk4-devel 'libadwaita*-devel'
     - mkdir -p ~/rpmbuild/SOURCES
     - tar czf ~/rpmbuild/SOURCES/scanner-app.tar.gz .
     - cp packaging/scanner-app.desktop packaging/scanner-app.svg ~/rpmbuild/SOURCES/ || true

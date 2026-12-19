@@ -13,6 +13,8 @@ if [[ "${1:-}" == "--release" ]]; then
 fi
 
 # Пакеты для сборки (РЕД ОС / Fedora / ALT):
+#   sudo dnf install dnf-plugins-core
+#   sudo dnf config-manager --set-enabled crb      # CRB: там libadwaita-devel (EL9)
 #   sudo dnf install rust cargo clang gtk4-devel libadwaita-devel \
 #                    sane-backends sane-airscan ipp-usb
 # Для FFI-бэкенда libsane дополнительно: sane-backends-devel

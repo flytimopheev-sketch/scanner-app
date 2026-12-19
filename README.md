@@ -100,6 +100,9 @@ sudo dnf install ./scanner-app-0.3.5-1.el9.x86_64.rpm
 
 ```bash
 # РЕД ОС / Fedora / EL9
+# libadwaita-devel в EL9 лежит в репозитории CRB:
+sudo dnf install dnf-plugins-core
+sudo dnf config-manager --set-enabled crb
 sudo dnf install rust cargo clang gtk4-devel libadwaita-devel \
                  sane-backends sane-airscan ipp-usb
 ./packaging/build.sh --release
