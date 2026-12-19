@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Документация и сборка
+    url: https://github.com/flytimopheev-sketch/scanner-app/blob/main/README.md
+    about: Установка, сборка, настройка РЕД ОС, консольный режим
+  - name: Офлайн-сборка для закрытой сети
+    url: https://github.com/flytimopheev-sketch/scanner-app/blob/main/OFFLINE_BUILD.md
+    about: RPM без интернета, vendor, зеркала

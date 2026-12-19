@@ -9,7 +9,7 @@
 %global debug_package %{nil}
 
 Name:           scanner-app
-Version:        0.3.4
+Version:        0.3.5
 Release:        1%{?dist}
 Summary:        Document scanner frontend for SANE (NAPS2-like)
 License:        GPL-3.0-or-later
@@ -82,6 +82,20 @@ install -Dm 0644 %{SOURCE2} %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/
 %{_datadir}/icons/hicolor/scalable/apps/%{name}.svg
 
 %changelog
+* Fri Dec 19 2026 Scanner App Team <dev@example.local> - 0.3.5-1
+- Реальные значения mode/source из возможностей драйвера: канонический
+  «Color» у некоторых МФУ называется «24bit Color[Fast]», «ADF» —
+  «Automatic Document Feeder»; scanimage/libsane получают точное значение
+  из списка ограничений (pick_option_value, параллельные mode_names/
+  source_names) — исправляет ошибки mode/source у Ricoh, Pantum, Kyocera
+- Планшет без --source, если драйвер его не называет (драйвер мог
+  оставаться в режиме ADF по умолчанию)
+- Дедупликация эскизов в галерее (thumbs_pending): при перестройке
+  после каждой страницы не плодятся задачи рендера; готовый эскиз
+  ищется по пути кэша, а не по сместившемуся индексу плитки
+- Очистка временных сканов старше 24 ч при старте GUI
+  (job/preview/send/cli/edit, каталоги sane-cfg-*)
+
 * Tue Oct 20 2026 Scanner App Team <dev@example.local> - 0.3.4-1
 - Страницы больше не теряются после успешного скана («пока нет страниц»):
   планшет теперь шлёт событие готовности страницы, последняя страница ADF

@@ -1,0 +1,68 @@
+name: Сообщить о проблеме
+description: Что-то работает не так — сканер не находится, скан не начинается, интерфейс ведёт себя странно
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо, что помогаете улучшать Scanner App. Чем больше деталей — тем быстрее диагностика.
+        Для проблем сканирования почти всегда нужны модель сканера, вывод `scanimage -L` и журнал приложения.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: Что произошло?
+      description: Опишите ожидаемое и фактическое поведение.
+      placeholder: Выбираю сканер Ricoh по IP, нажимаю «Сканировать» — прогресс доходит до 100%, страниц нет.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Шаги воспроизведения
+      placeholder: |
+        1. Добавить устройство по IP 192.168.1.50
+        2. Профиль «Цвет, 300 DPI, ADF»
+        3. Сканировать
+    validations:
+      required: true
+  - type: input
+    id: scanner
+    attributes:
+      label: Модель сканера / МФУ и подключение
+      placeholder: Ricoh MP C3003, сеть (eSCL по IP)
+    validations:
+      required: true
+  - type: textarea
+    id: scanimage
+    attributes:
+      label: Вывод scanimage -L
+      description: Выполните `scanimage -L` на той же машине и вставьте вывод.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Журнал приложения
+      description: Файлы ~/.local/share/scanner-app/logs/gui.log и worker.log — прикрепите или вставьте последние строки.
+      render: text
+  - type: dropdown
+    id: os
+    attributes:
+      label: ОС и версия
+      options:
+        - РЕД ОС 9
+        - РЕД ОС 8
+        - AlmaLinux 9 / CentOS Stream 9
+        - Fedora
+        - Debian / Ubuntu
+        - Другое (укажите в описании)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Версия Scanner App
+      placeholder: 0.3.5 (или «собран из main»)
+    validations:
+      required: true
