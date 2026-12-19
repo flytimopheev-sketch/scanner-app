@@ -67,8 +67,8 @@ export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=$PWD/packaging/glibc-compat.o -C li
 # Отключаем проверку версии pango: в бинарники прямые ссылки на pango-символы
 # не попадают (nm -D: все вызовы pango идут через libgtk-4.so.1, которая на
 # EL9 сама собрана против pango 1.48). Проверено локальной release-сборкой.
-export SYSTEM_DEPS_pango_NO_PKG_CONFIG=1
-export SYSTEM_DEPS_pango_LIB=pango-1.0
+export SYSTEM_DEPS_PANGO_NO_PKG_CONFIG=1
+export SYSTEM_DEPS_PANGO_LIB=pango-1.0
 
 cargo build --release --offline
 

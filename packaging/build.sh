@@ -26,8 +26,8 @@ echo "==> cargo build --$PROFILE"
 # Проверку версии отключаем: прямых ссылок на pango-символы в бинарниках нет
 # (все вызовы pango идут через libgtk-4.so.1). На системах с новым pango
 # (Debian/Fedora) это тоже безвредно.
-export SYSTEM_DEPS_pango_NO_PKG_CONFIG=1
-export SYSTEM_DEPS_pango_LIB=pango-1.0
+export SYSTEM_DEPS_PANGO_NO_PKG_CONFIG=1
+export SYSTEM_DEPS_PANGO_LIB=pango-1.0
 
 cargo build "--$PROFILE"
 

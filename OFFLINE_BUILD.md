@@ -45,8 +45,8 @@ tar -xzf scanner-app-0.2.1-offline.tar.gz
 cd scanner-app-0.2.1
 # pango в EL9 / РЕД ОС 9 — 1.48.7, а gtk4-rs 0.9 требует >= 1.50:
 # отключаем проверку (прямых ссылок на pango-символы в бинарниках нет)
-export SYSTEM_DEPS_pango_NO_PKG_CONFIG=1
-export SYSTEM_DEPS_pango_LIB=pango-1.0
+export SYSTEM_DEPS_PANGO_NO_PKG_CONFIG=1
+export SYSTEM_DEPS_PANGO_LIB=pango-1.0
 
 cargo build --release --offline
 ```
