@@ -18,6 +18,12 @@ Rust + GTK4 / libadwaita.
 
 <img src="docs/screenshots/01-main-window.png" width="760" alt="Главное окно Scanner App" />
 
+<a href="docs/videos/scanner-app-presentation-2.mp4">
+  <img src="docs/videos/scanner-app-poster-2.png" width="700" alt="Видеопрезентация Scanner App: главный экран и рабочий цикл" />
+</a>
+
+**▶ Видеопрезентация, 40 с** — [главный экран и рабочий цикл](docs/videos/scanner-app-presentation-2.mp4) · [обзор возможностей](docs/videos/scanner-app-presentation.mp4)
+
 </div>
 
 ## Почему это удобно
@@ -129,6 +135,17 @@ SCANNER_BACKEND=mock ./target/release/scanner-gui
 
 Три мок-устройства «сканируют» синтетические страницы с анимацией —
 удобно оценить интерфейс.
+
+## Видеопрезентация
+
+Два коротких ролика (40 секунд, 1080p, со звуком) лежат в [`docs/videos/`](docs/videos/) и приложены к релизу:
+
+| «Главный экран» — рабочий цикл программы | «Обзор» — возможности и сценарии |
+|---|---|
+| <a href="docs/videos/scanner-app-presentation-2.mp4"><img src="docs/videos/scanner-app-poster-2.png" width="380" alt="Ролик 2: главный экран" /></a> | <a href="docs/videos/scanner-app-presentation.mp4"><img src="docs/videos/scanner-app-poster.png" width="380" alt="Ролик 1: обзор" /></a> |
+| <a href="docs/videos/scanner-app-presentation-2.mp4">scanner-app-presentation-2.mp4</a> | <a href="docs/videos/scanner-app-presentation.mp4">scanner-app-presentation.mp4</a> |
+
+Кадры и анимация собраны кодом на open-source генераторе [cinetic](https://github.com/Leonxlnx/cinetic) (Remotion), музыка и звуки — свободные (mixkit, Kenney CC0); авторские указания — [CREDITS-1.md](docs/videos/CREDITS-1.md) и [CREDITS-2.md](docs/videos/CREDITS-2.md).
 
 ## Скриншоты
 
@@ -316,6 +333,7 @@ scanner-app/
 ├── .gitlab-ci.yml             # тот же конвейер для GitLab CE
 ├── data/schema.sql            # схема SQLite (справочно)
 ├── docs/screenshots/          # снимки интерфейса (мок-режим)
+├── docs/videos/               # видеопрезентация (ролики + постеры + титры)
 ├── packaging/
 │   ├── scanner-app.spec       # RPM-пакет (AlmaLinux 9 → РЕД ОС 9)
 │   ├── glibc-compat.c         # шим glibc 2.35+ → 2.34 (hypot, pidfd_*)
