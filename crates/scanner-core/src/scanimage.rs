@@ -357,6 +357,24 @@ impl ScanimageBackend {
                 if self.cancel.load(Ordering::SeqCst) {
                     return Err(ScannerError::Cancelled);
                 }
+                // Часть драйверов завершает пакет ошибкой «податчик пуст» уже
+                // ПОСЛЕ записи всех страниц: scanimage выходит с ненулевым
+                // кодом, а страницы на диске. Такой пакет считаем успешным,
+                // иначе пользователь получает «скан не удался» и документ без
+                // страниц, хотя всё отсканировано.
+                if use_batch {
+                    let files = collect_batch_files(out_dir);
+                    let lower = stderr_text.to_lowercase();
+                    let feeder_empty = lower.contains("out of documents")
+                        || lower.contains("no documents");
+                    if !files.is_empty() && feeder_empty {
+                        log::info!(
+                            "податчик опустел после {} страниц — завершаем пакет как успешный",
+                            files.len()
+                        );
+                        return Ok(files);
+                    }
+                }
                 let msg = stderr_text
                     .lines()
                     .filter(|l| !l.trim().is_empty())
@@ -571,7 +589,17 @@ impl ScannerBackend for ScanimageBackend {
         );
         if wants_geometry {
             if let Err(e) = &result {
-                if Self::geometry_rejected(&e.to_string()) {
+                // Повтор без геометрии оправдан ТОЛЬКО если страницы ещё не
+                // писались: отказ опций (-l/-t/-x/-y) происходит при их разборе,
+                // ДО первого кадра. Ошибка в середине пакета («Invalid argument»,
+                // «Error during device I/O» на второй и далее страницах) под
+                // эти шаблоны тоже попадает, но повтор с очисткой каталога
+                // удалил бы уже отсканированные страницы. Раньше автоподатчик
+                // сканировал весь стоп, а в документе оставалась одна страница:
+                // сбой чтения второй страницы стирал первую и порождал
+                // бессмысленный повтор на опустевшем податчике.
+                let written = collect_batch_files(out_dir);
+                if Self::geometry_rejected(&e.to_string()) && written.is_empty() {
                     log::warn!("драйвер отклонил геометрию кадра, повтор без неё: {e}");
                     result = self.execute_scan(
                         build_args(false),
@@ -1100,7 +1128,8 @@ fn run_capture(mut cmd: Command, timeout: Duration) -> Result<(String, String, O
     }
 }
 
-fn collect_batch_files(out_dir: &Path) -> Vec<PathBuf> {
+/// Файлы страниц пакетного скана в каталоге задания (page-*.tiff по возрастанию).
+pub fn collect_batch_files(out_dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(out_dir)
         .map(|rd| {
             rd.filter_map(|e| e.ok())
@@ -1349,5 +1378,204 @@ mod tests {
         let conf = std::fs::read_to_string(cfg.join("airscan.conf")).unwrap();
         assert!(conf.contains("wsd:http://10.0.0.2:5357"), "conf: {conf}");
         let _ = std::fs::remove_dir_all(&cfg);
+    }
+}
+/// Интеграционные тесты пакетного скана с подменой scanimage (SCANIMAGE_BIN).
+/// Фейковый скрипт эмулирует поведение реального scanimage: --help отвечает
+/// пустотой (устройство «открылось»), пакет пишет page-NNNN.tiff из шаблона.
+/// Общий мьютекс: SCANIMAGE_BIN и FAKE_* — переменные процесса, тесты
+/// не должны их перетирать друг у друга.
+#[cfg(all(test, unix))]
+mod batch_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static SCAN_ENV: Mutex<()> = Mutex::new(());
+
+    /// Написать фейковый scanimage: лог вызовов в $FAKE_LOG, количество
+    /// страниц $FAKE_PAGES из шаблона $FAKE_TEMPLATE, ошибка $FAKE_ERR
+    /// (в stderr, ненулевой код возврата).
+    fn fake_scanimage(dir: &Path) -> PathBuf {
+        let script = dir.join("scanimage");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+echo "$@" >> "$FAKE_LOG"
+case "$*" in
+  *--help*) exit 0 ;;
+esac
+i=1
+while [ "$i" -le "$FAKE_PAGES" ]; do
+  cp "$FAKE_TEMPLATE" "$(printf 'page-%04d.tiff' "$i")"
+  i=$((i+1))
+done
+if [ -n "$FAKE_ERR" ]; then
+  echo "scanimage: $FAKE_ERR" >&2
+  exit 1
+fi
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        script
+    }
+
+    fn template(dir: &Path) -> PathBuf {
+        let path = dir.join("template.tiff");
+        crate::imageproc::save(&image::DynamicImage::new_rgb8(40, 50), &path, 95).unwrap();
+        path
+    }
+
+    fn set_env(key: &str, val: &str) {
+        // В тестах Rust 1.75+ set_var небезопасен только в 2024-редакции.
+        std::env::set_var(key, val);
+    }
+
+    fn run_batch(
+        script: &Path,
+        out_dir: &Path,
+        pages: u32,
+        err: &str,
+    ) -> (
+        Result<Vec<PathBuf>>,
+        Vec<String>,
+        usize, // вызовов scanimage (без --help)
+    ) {
+        set_env("SCANIMAGE_BIN", script.to_string_lossy().as_ref());
+        set_env("FAKE_PAGES", &pages.to_string());
+        set_env("FAKE_ERR", err);
+        let log = out_dir.parent().unwrap().join("invocations.log");
+        let _ = std::fs::remove_file(&log);
+        set_env("FAKE_LOG", log.to_string_lossy().as_ref());
+
+        let backend = ScanimageBackend::new();
+        let opts = crate::options::ScanOptions {
+            resolution: 300,
+            mode: crate::options::ScanMode::Color,
+            source: crate::options::ScanSource::Adf,
+            format: crate::options::PageFormat::A4,
+        };
+        let done = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = done.clone();
+        let progress = move |p: ScanProgress| {
+            if let ScanProgress::PageDone(n, path) = p {
+                sink.lock().unwrap().push((n, path));
+            }
+        };
+        let result = backend.scan("test-device", &opts, out_dir, &progress);
+
+        let invocations = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.contains("--help"))
+            .count();
+        let events = done.lock().unwrap().clone();
+        let _ = std::env::remove_var("FAKE_ERR");
+        (
+            result,
+            events
+                .into_iter()
+                .map(|(_, p)| p.display().to_string())
+                .collect(),
+            invocations,
+        )
+    }
+
+    fn fresh_dir(tag: &str) -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("scan-batch-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let script_dir = base.join("bin");
+        let out_dir = base.join("job");
+        std::fs::create_dir_all(&script_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        (script_dir, out_dir)
+    }
+
+    /// Здоровое устройство: все страницы пакета возвращаются, по каждой —
+    /// PageDone.
+    #[test]
+    fn batch_scan_collects_all_pages() {
+        let _g = SCAN_ENV.lock().unwrap();
+        let (script_dir, out_dir) = fresh_dir("ok");
+        let script = fake_scanimage(&script_dir);
+        let tpl = template(&script_dir);
+        set_env("FAKE_TEMPLATE", tpl.to_string_lossy().as_ref());
+
+        let (result, events, invocations) = run_batch(&script, &out_dir, 3, "");
+        let files = result.expect("скан должен завершиться успехом");
+        assert_eq!(files.len(), 3, "все три страницы пакета");
+        assert_eq!(events.len(), 3, "PageDone на каждую страницу: {events:?}");
+        assert_eq!(invocations, 1, "повтор не нужен: {invocations}");
+        let _ = std::fs::remove_dir_all(out_dir.parent().unwrap());
+    }
+
+    /// ГЛАВНЫЙ РЕГРЕССИОННЫЙ ТЕСТ: сбой драйвера в середине пакета
+    /// («Invalid argument» на второй странице — реальное поведение
+    /// sane-airscan у части МФУ). Раньше этот сбой считался «отказом от
+    /// геометрии»: повтор с очисткой каталога удалял первую страницу, и в
+    /// документе оставалась одна. Теперь: ошибка возвращается как есть,
+    /// записанные страницы сохраняются, повтор не выполняется.
+    #[test]
+    fn mid_batch_io_error_keeps_scanned_pages() {
+        let _g = SCAN_ENV.lock().unwrap();
+        let (script_dir, out_dir) = fresh_dir("invalid-arg");
+        let script = fake_scanimage(&script_dir);
+        let tpl = template(&script_dir);
+        set_env("FAKE_TEMPLATE", tpl.to_string_lossy().as_ref());
+
+        let (result, events, invocations) =
+            run_batch(&script, &out_dir, 1, "sane_read: Invalid argument");
+        assert!(result.is_err(), "сбой не маскируем успехом");
+        assert_eq!(events.len(), 1, "первая страница дошла как PageDone");
+        assert_eq!(invocations, 1, "повтор без геометрии не выполняется");
+        // Файл первой страницы не удалён «очисткой перед повтором».
+        assert!(
+            out_dir.join("page-0001.tiff").exists(),
+            "страница сохранена на диске"
+        );
+        let _ = std::fs::remove_dir_all(out_dir.parent().unwrap());
+    }
+
+    /// Драйвер завершает пакет ошибкой «податчик пуст» после последней
+    /// страницы (ненулевой код scanimage, но все страницы записаны) —
+    /// пакет считается успешным.
+    #[test]
+    fn feeder_empty_after_pages_is_success() {
+        let _g = SCAN_ENV.lock().unwrap();
+        let (script_dir, out_dir) = fresh_dir("no-docs");
+        let script = fake_scanimage(&script_dir);
+        let tpl = template(&script_dir);
+        set_env("FAKE_TEMPLATE", tpl.to_string_lossy().as_ref());
+
+        let (result, events, _) = run_batch(
+            &script,
+            &out_dir,
+            4,
+            "sane_start: Document feeder out of documents",
+        );
+        let files = result.expect("пакет с ошибкой NO_DOCS в конце — успешный");
+        assert_eq!(files.len(), 4);
+        assert_eq!(events.len(), 4);
+        let _ = std::fs::remove_dir_all(out_dir.parent().unwrap());
+    }
+
+    /// Настоящий отказ опций (до первого кадра, страниц нет) — повтор без
+    /// геометрии выполняется, как и раньше.
+    #[test]
+    fn option_rejection_still_retries() {
+        let _g = SCAN_ENV.lock().unwrap();
+        let (script_dir, out_dir) = fresh_dir("unrecognized");
+        let script = fake_scanimage(&script_dir);
+        let tpl = template(&script_dir);
+        set_env("FAKE_TEMPLATE", tpl.to_string_lossy().as_ref());
+
+        let (result, events, invocations) =
+            run_batch(&script, &out_dir, 0, "unrecognized option --y");
+        assert!(result.is_err());
+        assert_eq!(events.len(), 0);
+        assert_eq!(invocations, 2, "повтор без геометрии выполнен");
+        let _ = std::fs::remove_dir_all(out_dir.parent().unwrap());
     }
 }

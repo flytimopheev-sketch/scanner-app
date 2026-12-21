@@ -9,7 +9,7 @@
 %global debug_package %{nil}
 
 Name:           scanner-app
-Version:        0.3.5
+Version:        0.3.6
 Release:        1%{?dist}
 Summary:        Document scanner frontend for SANE (NAPS2-like)
 License:        GPL-3.0-or-later
@@ -89,6 +89,18 @@ install -Dm 0644 %{SOURCE2} %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/
 %{_datadir}/icons/hicolor/scalable/apps/%{name}.svg
 
 %changelog
+* Sun Dec 21 2026 Scanner App Team <dev@example.local> - 0.3.6-1
+- Многостраничный скан ADF и дуплекс: сбой драйвера в середине пакета
+  («Invalid argument», «Error during device I/O» на второй и далее
+  страницах — типично для sane-airscan) больше не удаляет отсканированные
+  страницы: повтор без геометрии кадра выполняется только если не записано
+  ни одной страницы, а страницы, успевшие записаться до сбоя, добавляются
+  в документ из списка воркера
+- Пакет, завершённый драйвером ошибкой «податчик пуст» после записи всех
+  страниц, считается успешным (скан не помечается ошибкой)
+- При смерти воркера во время скана страницы из каталога задания
+  восстанавливаются в галерею
+
 * Sat Dec 19 2026 Scanner App Team <dev@example.local> - 0.3.5-1
 - Реальные значения mode/source из возможностей драйвера: канонический
   «Color» у некоторых МФУ называется «24bit Color[Fast]», «ADF» —

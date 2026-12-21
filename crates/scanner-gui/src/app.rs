@@ -70,6 +70,9 @@ pub struct Ui {
     pub tiles: RefCell<Vec<gtk::Overlay>>,
     /// Подавление обработчиков при программной установке значений.
     pub suppress: Cell<bool>,
+    /// Каталог задания текущего скана (для спасения страниц, если воркер
+    /// умер, не прислав ни Finished, ни Failed).
+    pub job_out_dir: RefCell<Option<std::path::PathBuf>>,
     /// Открытый диалог добавления устройства.
     pub add_dialog: RefCell<Option<Rc<AddDeviceUi>>>,
 }
@@ -826,6 +829,7 @@ fn build_main_ui(window: &adw::ApplicationWindow, state: &SharedState) -> Rc<Ui>
         pics: RefCell::new(Vec::new()),
         tiles: RefCell::new(Vec::new()),
         suppress: Cell::new(false),
+        job_out_dir: RefCell::new(None),
         add_dialog: RefCell::new(None),
     });
 
@@ -1688,6 +1692,9 @@ pub fn do_scan(ctx: &Ctx) {
     let options = ctx.state.borrow().options;
     let out_dir = scanner_core::config::tmp_scan_dir()
         .join(format!("job-{}", chrono::Local::now().format("%Y%m%d-%H%M%S%3f")));
+    // Запоминаем каталог задания: если воркер умрёт, не прислав ни Finished,
+    // ни Failed, спасём записанные страницы из него при обработке Dead.
+    *ctx.ui.job_out_dir.borrow_mut() = Some(out_dir.clone());
 
     {
         let mut st = ctx.state.borrow_mut();
@@ -3248,8 +3255,19 @@ pub fn handle_worker_msg(ctx: &Ctx, msg: WorkerIn) {
                 }
             }
             ctx.caps_pending.borrow_mut().clear();
+            let was_scanning = ctx.state.borrow().scanning;
             ctx.state.borrow_mut().scanning = false;
+            ctx.state.borrow_mut().duplex_pass = crate::state::DuplexPass::None;
             set_scanning_ui(ctx, false);
+            // Воркер умер во время скана, не прислав Finished/Failed: спасаем
+            // страницы, успевшие записаться в каталог задания.
+            if was_scanning {
+                if let Some(dir) = ctx.ui.job_out_dir.borrow().as_ref() {
+                    let files = scanner_core::scanimage::collect_batch_files(dir);
+                    reconcile_finished_pages(ctx, &files);
+                    rebuild_gallery(ctx);
+                }
+            }
             let text = format!("scanner-worker: {reason}");
             set_status(ctx, &text, true);
             scanner_core::config::append_log(&text);
@@ -3375,18 +3393,23 @@ fn handle_scan_event(ctx: &Ctx, ev: ScanEvent) {
             rebuild_gallery(ctx);
             set_status(ctx, &t(lang, "status.scan_cancelled"), false);
         }
-        ScanEvent::Failed { error, .. } => {
+        ScanEvent::Failed { error, files, .. } => {
             ctx.state.borrow_mut().scanning = false;
             ctx.state.borrow_mut().duplex_pass = crate::state::DuplexPass::None;
             ctx.auto_cancel_sent.set(None);
             set_scanning_ui(ctx, false);
+            // Страницы, успевшие записаться до сбоя, показываем: сбой в середине
+            // пакета оборвал PageDone (или страница легла между опросами) —
+            // дополняем документ из списка воркера, иначе в галерее остаётся
+            // только первая страница при полностью просканированном стопе.
+            let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+            reconcile_finished_pages(ctx, &files);
             // Устройство, не отдавшее скан, помечаем недоступным.
             let selected = ctx.state.borrow().device.clone();
             if let Some(dev) = selected {
                 set_device_status(ctx, &dev.device_name, crate::state::DevStatus::Down);
             }
-            // Страницы, успевшие дойти до диска, показываем (и убираем
-            // «шестерёнку») — иначе после ошибки спиннер крутился вечно.
+            // Убираем «шестерёнку» — иначе после ошибки спиннер крутился вечно.
             rebuild_gallery(ctx);
             set_status(ctx, &format!("{}: {error}", t(lang, "status.scan_failed")), true);
             scanner_core::config::append_log(&format!("scan failed: {error}"));

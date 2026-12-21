@@ -14,7 +14,15 @@ pub enum ScanEvent {
     PageProgress { page: u32, percent: f32 },
     PageDone { page: u32, path: String },
     Finished { pages: u32, files: Vec<String> },
-    Failed { code: String, error: String },
+    /// Сбой задания. `files` — страницы, успевшие записаться до ошибки
+    /// (сбой мог оборвать передачу PageDone): GUI добавит их в документ.
+    /// `default` — совместимость протокола со старыми воркерами.
+    Failed {
+        code: String,
+        error: String,
+        #[serde(default)]
+        files: Vec<String>,
+    },
     Cancelled,
 }
 
@@ -131,9 +139,17 @@ pub fn run_scan_job(
                 let _ = tx.send(ScanEvent::Cancelled);
             }
             Err(e) => {
+                // Страницы, успевшие записаться до сбоя: GUI добавит их в
+                // документ (PageDone по ним мог не дойти — сбой оборвал
+                // передачу событий или случился между опросами).
+                let files: Vec<String> = crate::scanimage::collect_batch_files(&out_dir)
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
                 let _ = tx.send(ScanEvent::Failed {
                     code: e.code().to_string(),
                     error: e.to_string(),
+                    files,
                 });
             }
         }
