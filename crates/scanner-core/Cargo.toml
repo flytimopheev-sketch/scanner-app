@@ -22,3 +22,4 @@ tiff = { workspace = true }
 lopdf = { workspace = true }
 rusqlite = { workspace = true }
 chrono = { workspace = true }
+libc = { workspace = true }

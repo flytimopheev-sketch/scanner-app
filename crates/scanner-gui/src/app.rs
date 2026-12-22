@@ -64,6 +64,8 @@ pub struct Ui {
     /// Эскизы в процессе рендера (пути кэша): защита от дублей заданий
     /// при перестройке галереи на каждой отсканированной странице.
     pub thumbs_pending: RefCell<std::collections::HashSet<String>>,
+    /// Порядок вставки эскизов в кэш — для вытеснения старых при лимите.
+    pub thumb_order: RefCell<Vec<String>>,
     /// Picture каждой плитки (для обновления эскизов).
     pub pics: RefCell<Vec<gtk::Picture>>,
     /// Плитки (для подсветки выбранной).
@@ -105,6 +107,64 @@ pub enum UiMsg {
     PurgedBlanks(Vec<usize>),
     /// PDF подписан внешним инструментом (ГОСТ).
     Signed(String),
+}
+
+/// Очередь тяжёлых операций над страницами (декод TIFF — до сотен МБ).
+///
+/// Раньше каждая операция (эскиз плитки, проверка на пустоту, оценка
+/// перекоса) запускала СВОЙ поток: при многопостраничной подаче получали
+/// до трёх параллельных полных декодов на страницу, пик RSS достигал
+/// «декод × страниц», а glibc возвращал эту память ОС только по триму.
+/// Теперь всё идёт через один поток-исполнитель: пик = один кадр, порядок
+/// сохранён (индексы стабильны), а память возвращается ОС после каждой
+/// операции.
+fn queue_heavy_job(job: impl FnOnce() + Send + 'static) {
+    static TX: std::sync::OnceLock<
+        std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>,
+    > = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let _ = std::thread::Builder::new()
+            .name("scanner-heavy".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job();
+                    scanner_core::mem::trim_process_memory();
+                }
+            });
+        tx
+    });
+    let _ = tx.send(Box::new(job));
+}
+
+/// Вернуть ОС память через паузу после тяжёлой стадии: даём очереди
+/// тяжёлых операций дорисовать уже принятые декоды, не споря с ними за кучу.
+fn schedule_mem_trim() {
+    glib::timeout_add_local_once(std::time::Duration::from_secs(3), || {
+        scanner_core::mem::trim_process_memory();
+    });
+}
+
+/// Вставка эскиза в кэш с вытеснением: текстура GDK держит RGBA-буфер
+/// целиком (~0.7 МБ на плитку) — без вытеснения кэш растёт весь сеанс,
+/// даже если страницы давно удалены из документа.
+fn thumb_cache_insert(ui: &Ui, key: String, tex: gtk::gdk::Texture) {
+    const CAP: usize = 96;
+    const KEEP: usize = 64;
+    let mut map = ui.thumbs.borrow_mut();
+    if map.contains_key(&key) {
+        map.insert(key, tex);
+        return;
+    }
+    let mut order = ui.thumb_order.borrow_mut();
+    order.push(key.clone());
+    if order.len() > CAP {
+        let excess = order.len() - KEEP;
+        for old in order.drain(0..excess) {
+            map.remove(&old);
+        }
+    }
+    map.insert(key, tex);
 }
 
 pub struct AppCtx {
@@ -826,6 +886,7 @@ fn build_main_ui(window: &adw::ApplicationWindow, state: &SharedState) -> Rc<Ui>
         sw_flip_even,
         thumbs: RefCell::new(HashMap::new()),
         thumbs_pending: RefCell::new(std::collections::HashSet::new()),
+        thumb_order: RefCell::new(Vec::new()),
         pics: RefCell::new(Vec::new()),
         tiles: RefCell::new(Vec::new()),
         suppress: Cell::new(false),
@@ -1971,7 +2032,7 @@ pub fn rebuild_gallery(ctx: &Ctx) {
             pic.set_paintable(Some(&tex));
         } else if thumb_path.exists() {
             if let Some(tex) = crate::state::load_texture(&thumb_path) {
-                ui.thumbs.borrow_mut().insert(key, tex.clone());
+                thumb_cache_insert(ui, key, tex.clone());
                 pic.set_paintable(Some(&tex));
             }
         } else {
@@ -1984,7 +2045,9 @@ pub fn rebuild_gallery(ctx: &Ctx) {
             let spawn = !ui.thumbs_pending.borrow().contains(&key);
             if spawn {
                 ui.thumbs_pending.borrow_mut().insert(key.clone());
-                std::thread::spawn(move || {
+                // Рендер в общей очереди: по потоку на плитку при
+                // многопостраничной подаче давало пик RSS «декод × страниц».
+                queue_heavy_job(move || {
                     // ThumbReady шлём и при неудаче рендера: обработчик
                     // освобождает слот pending в любом случае.
                     let _ = crate::state::render_thumb(&src, &edit, &out);
@@ -2222,6 +2285,8 @@ fn autofix_pages(ctx: &Ctx, indices: Vec<usize>) {
                 results.push((idx, angle, crop));
             }
         }
+        // Декоды полноразмерных кадров — возвращаем память ОС.
+        scanner_core::mem::trim_process_memory();
         tx.send_blocking(UiMsg::AutoFixed(results)).ok();
     });
 }
@@ -2278,6 +2343,8 @@ fn deskew_pages(ctx: &Ctx, indices: Vec<usize>) {
                 results.push((idx, angle));
             }
         }
+        // Декоды полноразмерных кадров — возвращаем память ОС.
+        scanner_core::mem::trim_process_memory();
         tx.send_blocking(UiMsg::DeskewFixed(results)).ok();
     });
 }
@@ -2422,6 +2489,8 @@ fn purge_blank_now(ctx: &Ctx) {
                 removed.push(i);
             }
         }
+        // Декоды всех страниц — возвращаем память ОС.
+        scanner_core::mem::trim_process_memory();
         tx.send_blocking(UiMsg::PurgedBlanks(removed)).ok();
     });
 }
@@ -2492,6 +2561,11 @@ fn clear_pages(ctx: &Ctx) {
         st.pages.clear();
         st.selected = None;
     }
+    // Кэш эскизов очищенного документа больше не нужен: освобождаем
+    // текстуры и память сразу, а не по мере вытеснения лимитом.
+    ctx.ui.thumbs.borrow_mut().clear();
+    ctx.ui.thumb_order.borrow_mut().clear();
+    scanner_core::mem::trim_process_memory();
     rebuild_gallery(ctx);
 }
 
@@ -2835,6 +2909,8 @@ fn start_export_with_opts(
                 }
             }
         })();
+        // Экспорт рендерил все страницы в полном размере — возвращаем память ОС.
+        scanner_core::mem::trim_process_memory();
         match result {
             Ok(files) => tx.send_blocking(UiMsg::Saved(files)).ok(),
             Err(e) => tx.send_blocking(UiMsg::ExportErr(e)).ok(),
@@ -3326,7 +3402,9 @@ fn handle_scan_event(ctx: &Ctx, ev: ScanEvent) {
                 // чтобы reconcile по Finished не добавил его второй раз.
                 ctx.pending_blank.borrow_mut().insert(path.clone());
                 let tx = ctx.ui_msg_tx.clone();
-                std::thread::spawn(move || {
+                // Проверка в общей очереди, не по потоку на страницу:
+                // иначе ADF-пакет давал N параллельных полных декодов.
+                queue_heavy_job(move || {
                     let blank = scanner_core::imageproc::is_blank_file(&path, threshold)
                         .unwrap_or(false);
                     tx.send_blocking(UiMsg::PageChecked { page, path, blank }).ok();
@@ -3348,6 +3426,8 @@ fn handle_scan_event(ctx: &Ctx, ev: ScanEvent) {
             // Убираем плитку-«шестерёнку»: галерея не перестраивалась
             // после конца скана, и спиннер крутился бесконечно.
             rebuild_gallery(ctx);
+            // Декоды страниц задания завершены — отдаём ОС лишнюю память.
+            schedule_mem_trim();
             match ctx.state.borrow().duplex_pass {
                 crate::state::DuplexPass::Front => {
                     // Лицевые готовы: запоминаем их количество и ждём переворота.
@@ -3391,6 +3471,7 @@ fn handle_scan_event(ctx: &Ctx, ev: ScanEvent) {
             set_scanning_ui(ctx, false);
             // Убираем «шестерёнку» и обновляем счётчик страниц.
             rebuild_gallery(ctx);
+            schedule_mem_trim();
             set_status(ctx, &t(lang, "status.scan_cancelled"), false);
         }
         ScanEvent::Failed { error, files, .. } => {
@@ -3411,6 +3492,7 @@ fn handle_scan_event(ctx: &Ctx, ev: ScanEvent) {
             }
             // Убираем «шестерёнку» — иначе после ошибки спиннер крутился вечно.
             rebuild_gallery(ctx);
+            schedule_mem_trim();
             set_status(ctx, &format!("{}: {error}", t(lang, "status.scan_failed")), true);
             scanner_core::config::append_log(&format!("scan failed: {error}"));
         }
@@ -3478,7 +3560,9 @@ fn add_scanned_page(ctx: &Ctx, page: u32, path: PathBuf) {
     // Авто-выравнивание: оцениваем перекос в фоне и доворачиваем страницу.
     if ctx.state.borrow().auto_deskew {
         let tx = ctx.ui_msg_tx.clone();
-        std::thread::spawn(move || {
+        // Оценка перекоса в общей очереди: по потоку на страницу
+        // ADF-пакет снова давал параллельные декоды (пик RSS).
+        queue_heavy_job(move || {
             let angle = scanner_core::imageproc::load(&path)
                 .map(|img| scanner_core::imageproc::detect_skew(&img))
                 .unwrap_or(0.0);
@@ -3513,7 +3597,7 @@ fn handle_ui_msg(ctx: &Ctx, msg: UiMsg) {
             // Задание завершено (успехом или нет) — слот снова свободен.
             ui.thumbs_pending.borrow_mut().remove(&key);
             if let Some(tex) = crate::state::load_texture(&path) {
-                ui.thumbs.borrow_mut().insert(key.clone(), tex.clone());
+                thumb_cache_insert(ui, key.clone(), tex.clone());
                 // Индекс плитки мог сдвинуться (удаление/перестановка/новая
                 // страница): ищем страницу, для которой рендерился эскиз.
                 let current = {

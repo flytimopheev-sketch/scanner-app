@@ -16,6 +16,7 @@ pub mod errors;
 pub mod export;
 pub mod i18n;
 pub mod imageproc;
+pub mod mem;
 pub mod mock;
 pub mod naming;
 pub mod ocr;

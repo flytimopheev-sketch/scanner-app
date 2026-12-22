@@ -13,6 +13,11 @@ use scanner_core::i18n::{t, Lang};
 use scanner_gui::{app, ui};
 
 fn main() -> anyhow::Result<()> {
+    // До создания потоков GTK/pool: не даём glibc заводить арену на каждый
+    // поток — иначе после параллельных декодов страниц RSS навсегда остаётся
+    // на пике (см. scanner_core::mem).
+    scanner_core::mem::limit_malloc_arenas(2);
+
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
     // Режим снимков под Xvfb: Vulkan-рендерер не отрисовывает вторичные окна
@@ -74,6 +79,14 @@ fn main() -> anyhow::Result<()> {
             scanner_core::config::append_log(&format!("gui init: {e}"));
             std::process::exit(1);
         }
+
+        // Периодический возврат памяти ОС: glibc держит freed-страницы в куче
+        // после больших заданий/экспортов; трим каждые 2 минуты сводит
+        // «простаивающий» RSS к фактическому рабочему набору (см. scanner_core::mem).
+        gtk4::glib::timeout_add_local(std::time::Duration::from_secs(120), || {
+            scanner_core::mem::trim_process_memory();
+            gtk4::glib::ControlFlow::Continue
+        });
     });
 
     app.run();

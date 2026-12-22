@@ -98,6 +98,9 @@ impl WorkerClient {
         let mut cmd = Command::new(&bin);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            // Память воркера: ограничиваем арены glibc и снаружи (на случай
+            // воркера, собранного без лимита в main), freed-кадры возвращаются ОС.
+            .env("MALLOC_ARENA_MAX", "2")
             .env("RUST_LOG", "warn");
         if let Some(f) = err_file {
             cmd.stderr(Stdio::from(f));

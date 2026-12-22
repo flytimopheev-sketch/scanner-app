@@ -1296,7 +1296,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "scanner-cli"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -1308,11 +1308,12 @@ dependencies = [
 
 [[package]]
 name = "scanner-core"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "anyhow",
  "chrono",
  "image",
+ "libc",
  "log",
  "lopdf",
  "rusqlite",
@@ -1324,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "scanner-gui"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1343,7 +1344,7 @@ dependencies = [
 
 [[package]]
 name = "scanner-worker"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "anyhow",
  "env_logger",

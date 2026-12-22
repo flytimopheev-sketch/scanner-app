@@ -23,6 +23,10 @@ enum Msg {
 }
 
 fn main() -> anyhow::Result<()> {
+    // До запуска рабочих потоков: не даём glibc заводить арену на каждый
+    // поток и «удерживать» freed-буферы страниц (см. scanner_core::mem).
+    scanner_core::mem::limit_malloc_arenas(2);
+
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
     let backend: Arc<dyn ScannerBackend> = create_backend();

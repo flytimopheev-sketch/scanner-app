@@ -128,6 +128,9 @@ pub fn run_scan_job(
                 // формата (драйвер проигнорировал геометрию кадра), обрезаем
                 // страницу до формата. Гарантирует «выбрал A4 — получил A4».
                 let files = crop_pages_to_format(&files, &options);
+                // Обрезка декодировала полноразмерные кадры — возвращаем
+                // память ОС, иначе воркер «в простое» держит пик RSS задания.
+                crate::mem::trim_process_memory();
                 let n = files.len() as u32;
                 let paths = files
                     .iter()

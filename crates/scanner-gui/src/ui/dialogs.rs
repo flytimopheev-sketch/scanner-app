@@ -627,6 +627,8 @@ pub fn show_crop(ctx: &Rc<AppCtx>) {
                     *aspect.borrow_mut() = a;
                     pic.set_paintable(Some(&tex));
                 }
+                // Декод исходника был полноразмерным — вернём память ОС.
+                scanner_core::mem::trim_process_memory();
             }
         });
     }
@@ -980,6 +982,8 @@ pub fn show_preview(ctx: &Rc<AppCtx>) {
                 if let Some(tex) = crate::state::load_texture(&path) {
                     pic.set_paintable(Some(&tex));
                 }
+                // Декод исходника был полноразмерным — вернём память ОС.
+                scanner_core::mem::trim_process_memory();
             }
         });
     }
@@ -1567,6 +1571,7 @@ pub fn show_device_preview(ctx: &Rc<AppCtx>, path: std::path::PathBuf) {
             if let Some(tex) = crate::state::load_texture(&path) {
                 pic.set_paintable(Some(&tex));
             }
+            scanner_core::mem::trim_process_memory();
             glib::ControlFlow::Break
         }
     });
