@@ -185,6 +185,9 @@ pub struct AppCtx {
     /// без этого зависший скан навсегда блокировал интерфейс («шестерёнка
     /// крутится», все контролы нечувствительны).
     pub last_scan_event: Cell<std::time::Instant>,
+    /// Момент запуска текущего задания: по нему сердцебиение показывает
+    /// в статусе «Сканирование… N с», пока страницы ещё не пошли.
+    pub scan_started: Cell<std::time::Instant>,
     /// Когда отправляли автоматическую отмену зависшего задания.
     pub auto_cancel_sent: Cell<Option<std::time::Instant>>,
     /// Момент запуска предпросмотра планшета (для сторожа).
@@ -275,6 +278,7 @@ pub fn run(app: &adw::Application) -> anyhow::Result<()> {
         caps_pending,
         last_dead_toast: Cell::new(None),
         last_scan_event: Cell::new(std::time::Instant::now()),
+        scan_started: Cell::new(std::time::Instant::now()),
         auto_cancel_sent: Cell::new(None),
         preview_started: Cell::new(None),
         pending_blank: RefCell::new(std::collections::HashSet::new()),
@@ -1781,6 +1785,7 @@ pub fn do_scan(ctx: &Ctx) {
     set_status(ctx, &status_text, false);
     // Сторож отсчитывает время с момента запуска задания.
     ctx.last_scan_event.set(std::time::Instant::now());
+    ctx.scan_started.set(std::time::Instant::now());
     ctx.auto_cancel_sent.set(None);
 
     if ctx
@@ -3384,12 +3389,22 @@ fn handle_scan_event(ctx: &Ctx, ev: ScanEvent) {
             set_status(ctx, &scanner_core::tf!(lang, "status.page", page), false)
         }
         ScanEvent::PageProgress { percent, .. } => {
-            // percent < 0 — сердцебиение воркера (признак живого задания),
-            // полосу прогресса не двигаем.
+            // percent < 0 — сердцебиение воркера (признак живого задания):
+            // полосу не двигаем (она пульсирует таймером), но статус
+            // обновляем — пользователь видит, что задание живо и сколько
+            // оно уже идёт, даже когда страницы ещё не пошли (прогрев,
+            // медленная передача кадра, долгая проверка портов).
             if percent >= 0.0 {
                 ctx.ui
                     .progress
                     .set_fraction((percent as f64 / 100.0).clamp(0.0, 1.0));
+            } else {
+                let secs = ctx.scan_started.get().elapsed().as_secs();
+                set_status(
+                    ctx,
+                    &scanner_core::tf!(lang, "status.scanning.elapsed", secs),
+                    false,
+                );
             }
         }
         ScanEvent::PageDone { page, path } => {

@@ -234,6 +234,7 @@ pub fn t(lang: Lang, key: &str) -> String {
         "autofix.done" => ("Выправлено страниц: {}", "Straightened {} pages"),
         "autofix.nothing" => ("Выберите страницу", "Select a page first"),
         "status.scanning" => ("Сканирование…", "Scanning…"),
+        "status.scanning.elapsed" => ("Сканирование… {} с", "Scanning… {} s"),
         "status.page" => ("Страница {}", "Page {}"),
         "status.cancelling" => ("Остановка…", "Stopping…"),
         "status.scan_done" => ("Готово: страниц {}", "Done: {} pages"),

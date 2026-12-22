@@ -101,7 +101,11 @@ impl WorkerClient {
             // Память воркера: ограничиваем арены glibc и снаружи (на случай
             // воркера, собранного без лимита в main), freed-кадры возвращаются ОС.
             .env("MALLOC_ARENA_MAX", "2")
-            .env("RUST_LOG", "warn");
+            // RUST_LOG=info: в worker.log попадает полный ход задания
+            // (вызовы scanimage, кандидаты URI, каждая записанная страница,
+            // докачки, решения «податчик пуст») — без него диагностика
+            // пользовательских сценариев невозможна.
+            .env("RUST_LOG", "info");
         if let Some(f) = err_file {
             cmd.stderr(Stdio::from(f));
         } else {

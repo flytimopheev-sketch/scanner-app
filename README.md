@@ -92,7 +92,7 @@ Rust + GTK4 / libadwaita.
 (`scanner-app-<версия>-1.el9.x86_64.rpm` + контрольная сумма `.sha256`):
 
 ```bash
-sudo dnf install ./scanner-app-0.3.6-1.el9.x86_64.rpm
+sudo dnf install ./scanner-app-0.3.9-1.el9.x86_64.rpm
 ```
 
 Пакет тянет `sane-backends`, рекомендует `sane-airscan`, `ipp-usb`,
