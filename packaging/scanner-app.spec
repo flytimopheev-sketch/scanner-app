@@ -9,7 +9,7 @@
 %global debug_package %{nil}
 
 Name:           scanner-app
-Version:        0.3.8
+Version:        0.3.9
 Release:        1%{?dist}
 Summary:        Document scanner frontend for SANE (NAPS2-like)
 License:        GPL-3.0-or-later
