@@ -9,7 +9,7 @@
 %global debug_package %{nil}
 
 Name:           scanner-app
-Version:        0.3.6
+Version:        0.3.7
 Release:        1%{?dist}
 Summary:        Document scanner frontend for SANE (NAPS2-like)
 License:        GPL-3.0-or-later
@@ -89,6 +89,13 @@ install -Dm 0644 %{SOURCE2} %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/
 %{_datadir}/icons/hicolor/scalable/apps/%{name}.svg
 
 %changelog
+* Mon Dec 22 2026 Scanner App Team <dev@example.local> - 0.3.7-1
+- Сканер, добавленный по IP: проверка подключения проходила (отвечал
+  веб-интерфейс МФУ), но скан не выполнялся — один синтезированный URI
+  «escl:http://ip:порт» открывался не у всех МФУ (нестандартный порт/путь
+  eSCL у Ricoh/Pantum, или сканирование включено только в WSD). Теперь
+  перебираются варианты URI (пользовательский, airscan-discover, синтез
+  eSCL, WSD-фолбэк), порт выбирается по eSCL-пробе среди живых TCP
 * Sun Dec 21 2026 Scanner App Team <dev@example.local> - 0.3.6-1
 - Многостраничный скан ADF и дуплекс: сбой драйвера в середине пакета
   («Invalid argument», «Error during device I/O» на второй и далее

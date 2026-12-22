@@ -154,6 +154,22 @@ impl ScanimageBackend {
         .any(|m| text.contains(m))
     }
 
+    /// Похоже ли сообщение на отказ ОТКРЫТЬ устройство (URI не отвечает,
+    /// неверный или eSCL/WSD путь не существует). Для ручного устройства
+    /// в этом случае пробуем следующий вариант URI (см. manual_uris).
+    fn open_rejected(text: &str) -> bool {
+        [
+            "open of device",
+            "Failed to open",
+            "failed to open",
+            "Invalid argument",
+            "no SANE device",
+            "Error during device I/O",
+        ]
+        .iter()
+        .any(|m| text.contains(m))
+    }
+
     /// Выполнить подготовленную команду scanimage и собрать страницы.
     fn execute_scan(
         &self,
@@ -425,38 +441,55 @@ impl ScannerBackend for ScanimageBackend {
         // Устройство, добавленное вручную по IP — работаем через временный конфиг.
         if let Some((proto, ip, port, alias, uri)) = parse_manual(device) {
             let (ip, port) = resolve_manual_endpoint(&ip, &port, &proto)?;
-            // URI не указан — пробуем узнать точный из airscan-discover
-            // (нестандартный порт/путь eSCL у Ricoh/Pantum и т.п.).
-            let uri = uri.or_else(|| discover_uri_cached(&ip));
-            let (cfg_dir, sane_name) = prepare_manual_config(&proto, &ip, &port, &alias, uri.as_deref())?;
-            let args = vec![
-                "--help".to_string(),
-                "-d".to_string(),
-                sane_name,
-            ];
-            let mut cmd = Command::new(Self::bin());
-            cmd.args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .env("SANE_CONFIG_DIR", &cfg_dir);
-            let (stdout, stderr, code) = run_capture(cmd, Duration::from_secs(30))
-                .map_err(|e| manual_hint(device, e))?;
-            // scanimage печатает опции устройства только если оно открылось.
-            // Пустой stdout с ненулевым кодом = устройство недоступно.
-            if stdout.trim().is_empty() && code != Some(0) {
+            // Точный URI нужен для МФУ с нестандартным портом/путём eSCL
+            // (Ricoh, Pantum); если и он не открывается — перебираем
+            // варианты (escl ↔ wsd, другой порт) в порядке приоритета.
+            let uris = manual_uris(&proto, &ip, &port, uri.as_deref());
+            let candidates = manual_configs(&alias, &uris)?;
+            let mut last_err: Option<ScannerError> = None;
+            for (cfg_dir, sane_name) in &candidates {
+                let args = vec![
+                    "--help".to_string(),
+                    "-d".to_string(),
+                    sane_name.clone(),
+                ];
+                let mut cmd = Command::new(Self::bin());
+                cmd.args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .env("SANE_CONFIG_DIR", cfg_dir);
+                let (stdout, stderr, code) = match run_capture(cmd, Duration::from_secs(30)) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                };
+                // scanimage печатает опции устройства только если оно открылось.
+                // Пустой stdout с ненулевым кодом = устройство недоступно —
+                // пробуем следующий вариант URI.
+                if !stdout.trim().is_empty() || code == Some(0) {
+                    return Ok(parse_capabilities(&stdout));
+                }
                 let tail = stderr
                     .lines()
                     .rev()
                     .find(|l| !l.trim().is_empty())
                     .unwrap_or("scanimage вернул пустой вывод")
                     .to_string();
-                return Err(manual_hint(
-                    device,
-                    ScannerError::Sane(format!("scanimage: {tail}")),
-                ));
+                let err = ScannerError::Sane(format!("scanimage: {tail}"));
+                if !Self::open_rejected(&err.to_string()) {
+                    last_err = Some(err);
+                    break;
+                }
+                log::warn!("URI не открылся ({err}); пробуем следующий вариант URI");
+                last_err = Some(err);
             }
-            return Ok(parse_capabilities(&stdout));
+            let err = last_err.unwrap_or_else(|| {
+                ScannerError::Sane("scanimage: устройство не открылось".into())
+            });
+            return Err(manual_hint(device, err));
         }
 
         let args = vec!["--help".to_string(), "-d".to_string(), device.to_string()];
@@ -501,18 +534,19 @@ impl ScannerBackend for ScanimageBackend {
         self.reset();
         std::fs::create_dir_all(out_dir)?;
 
-        // Устройство по IP: временный конфиг + airscan:<alias>.
-        let mut manual_env: Option<(PathBuf, String)> = None;
-        let sane_device = if let Some((proto, ip, port, alias, uri)) = parse_manual(device) {
-            let (ip, port) = resolve_manual_endpoint(&ip, &port, &proto)?;
-            // URI не указан — точный берём из airscan-discover (см. capabilities).
-            let uri = uri.or_else(|| discover_uri_cached(&ip));
-            let (cfg, sane_name) = prepare_manual_config(&proto, &ip, &port, &alias, uri.as_deref())?;
-            manual_env = Some((cfg, sane_name.clone()));
-            sane_name
-        } else {
-            device.to_string()
-        };
+        // Устройство по IP: временные конфиги + airscan:<alias>. Для МФУ,
+        // чей eSCL живёт на нестандартном порту/пути или только в WSD, один
+        // синтезированный URI не открывается — готовим список кандидатов
+        // (пользовательский → airscan-discover → синтез eSCL → WSD) и
+        // перебираем, пока какой-нибудь не откроется.
+        let manual: Option<Vec<(PathBuf, String)>> =
+            if let Some((proto, ip, port, alias, uri)) = parse_manual(device) {
+                let (ip, port) = resolve_manual_endpoint(&ip, &port, &proto)?;
+                let uris = manual_uris(&proto, &ip, &port, uri.as_deref());
+                Some(manual_configs(&alias, &uris)?)
+            } else {
+                None
+            };
 
         // Реальные значения режима/источника драйвера («24bit Color»,
         // «Automatic Document Feeder», …): канонические имена принимает
@@ -545,24 +579,23 @@ impl ScannerBackend for ScanimageBackend {
             _ => source_name.or_else(|| options.source.scanimage_name().map(|s| s.to_string())),
         };
 
-        let mut base_args: Vec<String> = vec![
-            "-d".into(), sane_device,
-            "--format".into(), "tiff".into(),
-            "--resolution".into(), options.resolution.to_string(),
-            "--mode".into(), mode_name,
-        ];
-        if let Some(src) = source_arg {
-            base_args.push("--source".into());
-            base_args.push(src);
-        }
         let use_batch = options.source != crate::options::ScanSource::Flatbed;
 
         // Геометрия кадра (-l/-t/-x/-y в мм): планшет и податчик с явным
         // форматом. «Максимальный» оставляет устройству собственную область.
         // Некоторые драйверы эти опции отвергают — тогда повторяем без них.
         let wants_geometry = options.format != crate::options::PageFormat::Max;
-        let build_args = |with_geometry: bool| -> Vec<String> {
-            let mut args = base_args.clone();
+        let build_args = |dev: &str, with_geometry: bool| -> Vec<String> {
+            let mut args: Vec<String> = vec![
+                "-d".into(), dev.to_string(),
+                "--format".into(), "tiff".into(),
+                "--resolution".into(), options.resolution.to_string(),
+                "--mode".into(), mode_name.clone(),
+            ];
+            if let Some(src) = &source_arg {
+                args.push("--source".into());
+                args.push(src.clone());
+            }
             if with_geometry {
                 let (w, h) = options.format.size_mm();
                 args.extend([
@@ -580,37 +613,93 @@ impl ScannerBackend for ScanimageBackend {
             args
         };
 
-        let mut result = self.execute_scan(
-            build_args(wants_geometry),
-            out_dir,
-            use_batch,
-            manual_env.clone(),
-            progress,
-        );
-        if wants_geometry {
-            if let Err(e) = &result {
-                // Повтор без геометрии оправдан ТОЛЬКО если страницы ещё не
-                // писались: отказ опций (-l/-t/-x/-y) происходит при их разборе,
-                // ДО первого кадра. Ошибка в середине пакета («Invalid argument»,
-                // «Error during device I/O» на второй и далее страницах) под
-                // эти шаблоны тоже попадает, но повтор с очисткой каталога
-                // удалил бы уже отсканированные страницы. Раньше автоподатчик
-                // сканировал весь стоп, а в документе оставалась одна страница:
-                // сбой чтения второй страницы стирал первую и порождал
-                // бессмысленный повтор на опустевшем податчике.
-                let written = collect_batch_files(out_dir);
-                if Self::geometry_rejected(&e.to_string()) && written.is_empty() {
-                    log::warn!("драйвер отклонил геометрию кадра, повтор без неё: {e}");
-                    result = self.execute_scan(
-                        build_args(false),
+        // Повтор без геометрии оправдан ТОЛЬКО если страницы ещё не
+        // писались: отказ опций (-l/-t/-x/-y) происходит при их разборе,
+        // ДО первого кадра. Ошибка в середине пакета («Invalid argument»,
+        // «Error during device I/O» на второй и далее страницах) под
+        // эти шаблоны тоже попадает, но повтор с очисткой каталога
+        // удалил бы уже отсканированные страницы.
+        let mut result = None;
+        match &manual {
+            None => {
+                let mut r = self.execute_scan(
+                    build_args(device, wants_geometry),
+                    out_dir,
+                    use_batch,
+                    None,
+                    progress,
+                );
+                if wants_geometry {
+                    if let Err(e) = &r {
+                        if collect_batch_files(out_dir).is_empty()
+                            && Self::geometry_rejected(&e.to_string())
+                        {
+                            log::warn!("драйвер отклонил геометрию кадра, повтор без неё: {e}");
+                            r = self.execute_scan(
+                                build_args(device, false),
+                                out_dir,
+                                use_batch,
+                                None,
+                                progress,
+                            );
+                        }
+                    }
+                }
+                result = Some(r);
+            }
+            Some(candidates) => {
+                let n = candidates.len();
+                for (i, (cfg, name)) in candidates.iter().enumerate() {
+                    let env = Some((cfg.clone(), name.clone()));
+                    let mut r = self.execute_scan(
+                        build_args(name, wants_geometry),
                         out_dir,
                         use_batch,
-                        manual_env,
+                        env.clone(),
                         progress,
                     );
+                    if wants_geometry {
+                        if let Err(e) = &r {
+                            if collect_batch_files(out_dir).is_empty()
+                                && Self::geometry_rejected(&e.to_string())
+                            {
+                                log::warn!("драйвер отклонил геометрию кадра, повтор без неё: {e}");
+                                r = self.execute_scan(
+                                    build_args(name, false),
+                                    out_dir,
+                                    use_batch,
+                                    env,
+                                    progress,
+                                );
+                            }
+                        }
+                    }
+                    match r {
+                        Ok(files) => {
+                            result = Some(Ok(files));
+                            break;
+                        }
+                        Err(e) => {
+                            // URI не открылся (устройство по IP добавлено, но
+                            // eSCL/WSD живёт по другому адресу): страницы ещё
+                            // не писались — пробуем следующий вариант URI.
+                            let empty = collect_batch_files(out_dir).is_empty();
+                            if empty && i + 1 < n && Self::open_rejected(&e.to_string()) {
+                                log::warn!(
+                                    "URI не открылся ({e}); пробуем следующий вариант URI"
+                                );
+                                continue;
+                            }
+                            result = Some(Err(e));
+                            break;
+                        }
+                    }
                 }
             }
         }
+        let result = result.unwrap_or_else(|| {
+            Err(ScannerError::Sane("сканер не вернул изображений".into()))
+        });
         result.map_err(|e| manual_hint(device, e))
     }
 
@@ -965,6 +1054,24 @@ fn resolve_manual_endpoint(
     port: &str,
     proto: &str,
 ) -> std::result::Result<(String, String), ScannerError> {
+    use std::sync::{Mutex, OnceLock};
+    // Результат с кэшем на 10 минут: capabilities и scan оба вызывают эту
+    // функцию — должны выбрать ОДИН И ТОТ ЖЕ порт (иначе имена опций из
+    // capabilities не подойдут к скану), а перебор портов с eSCL-пробой
+    // на каждом вызове стоил бы до 15–20 с на WSD-only устройстве.
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<String, (Instant, (String, String))>>> =
+        OnceLock::new();
+    let key = format!("{ip}|{port}|{proto}");
+    if let Some(cell) = CACHE.get() {
+        if let Ok(cache) = cell.lock() {
+            if let Some((at, hit)) = cache.get(&key) {
+                if at.elapsed() < Duration::from_secs(600) {
+                    return Ok(hit.clone());
+                }
+            }
+        }
+    }
+
     let try_connect = |p: u16| -> bool {
         match ip.trim().parse::<IpAddr>() {
             Ok(a) => TcpStream::connect_timeout(
@@ -977,34 +1084,62 @@ fn resolve_manual_endpoint(
     };
 
     let port_num: u16 = port.trim().parse().unwrap_or(8080);
-    if try_connect(port_num) {
-        return Ok((ip.to_string(), port.trim().to_string()));
-    }
-
-    // Указанный порт молчит — перебираем типовые.
-    let candidates: &[u16] = if proto == "wsd" {
+    // Кандидаты: указанный порт первым, затем типовые порты сканеров.
+    let mut candidates: Vec<u16> = vec![port_num];
+    let typical: &[u16] = if proto == "wsd" {
         &[5357, 80, 8080, 443]
     } else {
         &[80, 8080, 9090, 443, 5357]
     };
-    for &p in candidates {
-        if p == port_num {
-            continue;
-        }
-        if try_connect(p) {
-            log::warn!("порт {port_num} на {ip} не отвечает, используется {p}");
-            return Ok((ip.to_string(), p.to_string()));
+    for p in typical {
+        if !candidates.contains(p) {
+            candidates.push(*p);
         }
     }
-
-    Err(ScannerError::Other(format!(
-        "Сканер не отвечает на {ip}:{port_num} (проверены и типовые порты). \
-         Проверьте IP-адрес, что МФУ включено и в его веб-интерфейсе включено \
-         сетевое сканирование eSCL/AirScan или WSD. / \
-         Scanner does not respond at {ip}:{port_num}. Check the IP address, \
-         that the MFP is on and network scanning (eSCL/AirScan or WSD) is \
-         enabled in its web interface."
-    )))
+    // Живые по TCP (в порядке приоритета).
+    let mut live: Vec<u16> = Vec::new();
+    for p in candidates {
+        if try_connect(p) && !live.contains(&p) {
+            live.push(p);
+        }
+    }
+    if live.is_empty() {
+        return Err(ScannerError::Other(format!(
+            "Сканер не отвечает на {ip}:{port_num} (проверены и типовые порты). \
+             Проверьте IP-адрес, что МФУ включено и в его веб-интерфейсе включено \
+             сетевое сканирование eSCL/AirScan или WSD. / \
+             Scanner does not respond at {ip}:{port_num}. Check the IP address, \
+             that the MFP is on and network scanning (eSCL/AirScan or WSD) is \
+             enabled in its web interface."
+        )));
+    }
+    if live[0] != port_num {
+        log::warn!("порт {port_num} на {ip} не отвечает, используется {}", live[0]);
+    }
+    // TCP отвечает и веб-интерфейс МФУ — но скан по нему не работает.
+    // Среди живых портов предпочитаем тот, где реально отвечает eSCL.
+    let mut resolved = (ip.to_string(), live[0].to_string());
+    if let Ok(addr) = ip.trim().parse::<IpAddr>() {
+        for p in &live {
+            if http_probe_escl(addr, *p) {
+                if *p != live[0] {
+                    log::warn!(
+                        "eSCL подтвердился на порту {} вместо {} (веб-интерфейс?)",
+                        p,
+                        live[0]
+                    );
+                }
+                resolved = (ip.to_string(), p.to_string());
+                break;
+            }
+        }
+    }
+    if let Some(cell) = CACHE.get() {
+        if let Ok(mut cache) = cell.lock() {
+            cache.insert(key, (Instant::now(), resolved.clone()));
+        }
+    }
+    Ok(resolved)
 }
 
 /// Точный URI устройства по IP из airscan-discover, с кэшем на 10 минут.
@@ -1040,6 +1175,83 @@ fn discover_uri_cached(ip: &str) -> Option<String> {
     discovered
 }
 
+/// Нормализация URI к виду, который ждёт sane-airscan:
+/// «escl:http://…» / «wsd:http://…» (принимаются и голые http(s)://, и «IP:порт»).
+pub fn normalize_airscan_uri(u: &str, proto: &str) -> String {
+    let u = u.trim().to_string();
+    let scheme = if proto == "wsd" { "wsd" } else { "escl" };
+    if let Some(rest) = u.strip_prefix("http://") {
+        format!("{scheme}:http://{rest}")
+    } else if let Some(rest) = u.strip_prefix("https://") {
+        format!("{scheme}:https://{rest}")
+    } else if u.starts_with("escl:") || u.starts_with("wsd:") {
+        u
+    } else {
+        format!("{scheme}:http://{u}")
+    }
+}
+
+/// Кандидаты URI ручного устройства в порядке приоритета:
+/// 1) пользовательский (из проверки подключения / вставленный из airscan-discover);
+/// 2) найденный airscan-discover (нестандартный порт/путь eSCL Ricoh/Pantum);
+/// 3) синтез «escl:http://ip:порт»;
+/// 4) синтез «wsd:http://ip:5357» — МФУ, у которых сканирование только в WSD.
+/// Перебор чинит сценарий «добавился по IP, проверку прошёл (отвечает
+/// веб-интерфейс), но скан не идёт»: один угаданный URI открывался не всегда.
+pub fn manual_uris(
+    proto: &str,
+    ip: &str,
+    port: &str,
+    user_uri: Option<&str>,
+) -> Vec<String> {
+    let mut uris: Vec<String> = Vec::new();
+    let mut push = |u: String, uris: &mut Vec<String>| {
+        let u = u.trim().to_string();
+        if !u.is_empty() && !uris.contains(&u) {
+            uris.push(u);
+        }
+    };
+    if let Some(u) = user_uri {
+        push(normalize_airscan_uri(u, proto), &mut uris);
+    }
+    if let Some(d) = discover_uri_cached(ip) {
+        push(normalize_airscan_uri(&d, proto), &mut uris);
+    }
+    push(format!("escl:http://{ip}:{port}"), &mut uris);
+    push(format!("wsd:http://{ip}:5357"), &mut uris);
+    uris.truncate(4);
+    uris
+}
+
+/// Конфиги для каждого варианта URI: (SANE_CONFIG_DIR, имя для scanimage).
+/// Каталог уникален для URI: параллельная capabilities-проба не должна
+/// подменять airscan.conf устройства, которое сейчас сканируется.
+pub fn manual_configs(
+    alias: &str,
+    uris: &[String],
+) -> Result<Vec<(PathBuf, String)>> {
+    let safe_alias: String = alias.replace('"', "'").replace('|', " ");
+    let mut out = Vec::with_capacity(uris.len());
+    for uri in uris {
+        let dir = crate::config::tmp_scan_dir().join(format!(
+            "sane-cfg-{}",
+            crate::device::short_id(&format!("{safe_alias}|{uri}"))
+        ));
+        write_airscan_config(&dir, &safe_alias, uri)?;
+        out.push((dir, format!("airscan:{safe_alias}")));
+    }
+    Ok(out)
+}
+
+/// Записать временный airscan.conf/dll.conf в каталог конфигурации.
+fn write_airscan_config(dir: &Path, safe_alias: &str, uri: &str) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join("dll.conf"), "airscan\n")?;
+    let conf = format!("device \"{safe_alias}\" {{\n    uri = \"{uri}\"\n}}\n");
+    std::fs::write(dir.join("airscan.conf"), conf)?;
+    Ok(())
+}
+
 /// Временный SANE_CONFIG_DIR для устройства по IP — пользователю не нужно
 /// править /etc/sane.d/airscan.conf. Возвращает (каталог, имя для scanimage).
 pub fn prepare_manual_config(
@@ -1050,31 +1262,16 @@ pub fn prepare_manual_config(
     full_uri: Option<&str>,
 ) -> Result<(PathBuf, String)> {
     let safe_alias: String = alias.replace('"', "'").replace('|', " ");
-    let dir = crate::config::tmp_scan_dir().join(format!("sane-cfg-{}", crate::device::short_id(&safe_alias)));
-    std::fs::create_dir_all(&dir)?;
+    let dir = crate::config::tmp_scan_dir()
+        .join(format!("sane-cfg-{}", crate::device::short_id(&safe_alias)));
     let uri = match full_uri {
-        // URI из airscan-discover/пользователя — самый надёжный вариант.
-        Some(u) => {
-            let u = u.trim().to_string();
-            // Нормализуем схему: airscan ждёт "escl:http://..." / "wsd:http://...".
-            if let Some(rest) = u.strip_prefix("http://") {
-                let scheme = if proto == "wsd" { "wsd" } else { "escl" };
-                format!("{scheme}:http://{rest}")
-            } else if u.starts_with("escl:") || u.starts_with("wsd:") || u.starts_with("http://") {
-                u
-            } else {
-                let scheme = if proto == "wsd" { "wsd" } else { "escl" };
-                format!("{scheme}:http://{u}")
-            }
-        }
+        Some(u) => normalize_airscan_uri(u, proto),
         None => {
             let scheme = if proto == "wsd" { "wsd" } else { "escl" };
             format!("{scheme}:http://{ip}:{port}")
         }
     };
-    std::fs::write(dir.join("dll.conf"), "airscan\n")?;
-    let conf = format!("device \"{safe_alias}\" {{\n    uri = \"{uri}\"\n}}\n");
-    std::fs::write(dir.join("airscan.conf"), conf)?;
+    write_airscan_config(&dir, &safe_alias, &uri)?;
     Ok((dir, format!("airscan:{safe_alias}")))
 }
 
@@ -1379,6 +1576,62 @@ mod tests {
         assert!(conf.contains("wsd:http://10.0.0.2:5357"), "conf: {conf}");
         let _ = std::fs::remove_dir_all(&cfg);
     }
+
+    /// Нормализация URI: схемы airscan, голый http(s):// и «IP:порт».
+    #[test]
+    fn normalize_airscan_uri_variants() {
+        assert_eq!(
+            normalize_airscan_uri("escl:http://1.2.3.4:80/eSCL", "escl"),
+            "escl:http://1.2.3.4:80/eSCL"
+        );
+        assert_eq!(
+            normalize_airscan_uri("http://1.2.3.4:80/eSCL", "wsd"),
+            "wsd:http://1.2.3.4:80/eSCL"
+        );
+        assert_eq!(
+            normalize_airscan_uri("192.168.1.5:8080", "escl"),
+            "escl:http://192.168.1.5:8080"
+        );
+        assert_eq!(normalize_airscan_uri("https://1.2.3.4", "escl"), "escl:https://1.2.3.4");
+        assert_eq!(
+            normalize_airscan_uri(" wsd:http://1.2.3.4:5357 ", "escl"),
+            "wsd:http://1.2.3.4:5357"
+        );
+    }
+
+    /// Кандидаты URI: пользовательский первым, без дублей, WSD-фолбэк в конце.
+    /// (airscan-discover в тестовой среде отсутствует — второй пункт пуст.)
+    #[test]
+    fn manual_uris_dedup_and_fallback() {
+        let uris = manual_uris("escl", "10.0.0.9", "8080", None);
+        assert_eq!(uris[0], "escl:http://10.0.0.9:8080");
+        assert_eq!(uris[1], "wsd:http://10.0.0.9:5357");
+
+        // Пользовательский URI совпадает с синтезированным — дубля нет.
+        let uris = manual_uris("escl", "10.0.0.9", "8080", Some("escl:http://10.0.0.9:8080"));
+        assert_eq!(uris, vec![
+            "escl:http://10.0.0.9:8080".to_string(),
+            "wsd:http://10.0.0.9:5357".to_string(),
+        ]);
+
+        // Уникальный URI пользователя идёт первым.
+        let uris = manual_uris("escl", "10.0.0.9", "8080", Some("escl:http://10.0.0.9:9090/eSCL"));
+        assert_eq!(uris[0], "escl:http://10.0.0.9:9090/eSCL");
+    }
+
+    /// open_rejected: ошибки открытия устройства, но не ошибки сканирования.
+    #[test]
+    fn open_rejected_matches_open_errors_only() {
+        assert!(ScanimageBackend::open_rejected(
+            "scanimage: open of device airscan:X failed: Invalid argument"
+        ));
+        assert!(ScanimageBackend::open_rejected("Failed to open the device"));
+        assert!(ScanimageBackend::open_rejected("no SANE devices found"));
+        assert!(!ScanimageBackend::open_rejected(
+            "sane_start: Document feeder out of documents"
+        ));
+        assert!(!ScanimageBackend::open_rejected("scanimage: unrecognized option '--y'"));
+    }
 }
 /// Интеграционные тесты пакетного скана с подменой scanimage (SCANIMAGE_BIN).
 /// Фейковый скрипт эмулирует поведение реального scanimage: --help отвечает
@@ -1497,7 +1750,7 @@ exit 0
     /// PageDone.
     #[test]
     fn batch_scan_collects_all_pages() {
-        let _g = SCAN_ENV.lock().unwrap();
+        let _g = SCAN_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let (script_dir, out_dir) = fresh_dir("ok");
         let script = fake_scanimage(&script_dir);
         let tpl = template(&script_dir);
@@ -1519,7 +1772,7 @@ exit 0
     /// записанные страницы сохраняются, повтор не выполняется.
     #[test]
     fn mid_batch_io_error_keeps_scanned_pages() {
-        let _g = SCAN_ENV.lock().unwrap();
+        let _g = SCAN_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let (script_dir, out_dir) = fresh_dir("invalid-arg");
         let script = fake_scanimage(&script_dir);
         let tpl = template(&script_dir);
@@ -1543,7 +1796,7 @@ exit 0
     /// пакет считается успешным.
     #[test]
     fn feeder_empty_after_pages_is_success() {
-        let _g = SCAN_ENV.lock().unwrap();
+        let _g = SCAN_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let (script_dir, out_dir) = fresh_dir("no-docs");
         let script = fake_scanimage(&script_dir);
         let tpl = template(&script_dir);
@@ -1565,7 +1818,7 @@ exit 0
     /// геометрии выполняется, как и раньше.
     #[test]
     fn option_rejection_still_retries() {
-        let _g = SCAN_ENV.lock().unwrap();
+        let _g = SCAN_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let (script_dir, out_dir) = fresh_dir("unrecognized");
         let script = fake_scanimage(&script_dir);
         let tpl = template(&script_dir);
@@ -1577,5 +1830,86 @@ exit 0
         assert_eq!(events.len(), 0);
         assert_eq!(invocations, 2, "повтор без геометрии выполнен");
         let _ = std::fs::remove_dir_all(out_dir.parent().unwrap());
+    }
+
+    /// ГЛАВНЫЙ РЕГРЕССИОННЫЙ ТЕСТ IP-СКАНЕРА: устройство добавлено по IP,
+    /// TCP-проверку прошло (порт отвечает), но eSCL по этому URI не работает
+    /// (у МФУ Ricoh/Pantum сканирование на другом порту или только в WSD).
+    /// Раньше один синтезированный URI падал с «Invalid argument» и скан
+    /// не выполнялся вовсе. Теперь перебираем варианты URI, пока какой-нибудь
+    /// не откроется: fейковый scanimage читает airscan.conf и падает на escl,
+    /// работает на wsd.
+    #[test]
+    fn manual_device_falls_back_to_next_uri() {
+        let _g = SCAN_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("scan-manual-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let script_dir = base.join("bin");
+        let out_dir = base.join("job");
+        std::fs::create_dir_all(&script_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let script = script_dir.join("scanimage");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+echo "$@" >> "$FAKE_LOG"
+case "$*" in
+  *--help*) exit 0 ;;
+esac
+uri=$(grep -o 'uri = "[^"]*"' "$SANE_CONFIG_DIR/airscan.conf" 2>/dev/null | head -1)
+case "$uri" in
+  *escl:*)
+    echo "scanimage: open of device airscan:Office failed: Invalid argument" >&2
+    exit 1
+    ;;
+esac
+i=1
+while [ "$i" -le "$FAKE_PAGES" ]; do
+  cp "$FAKE_TEMPLATE" "$(printf 'page-%04d.tiff' "$i")"
+  i=$((i+1))
+done
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let tpl = template(&script_dir);
+        set_env("SCANIMAGE_BIN", script.to_string_lossy().as_ref());
+        set_env("FAKE_TEMPLATE", tpl.to_string_lossy().as_ref());
+        set_env("FAKE_PAGES", "2");
+        let log = base.join("invocations.log");
+        let _ = std::fs::remove_file(&log);
+        set_env("FAKE_LOG", log.to_string_lossy().as_ref());
+
+        // resolve_manual_endpoint требует живой TCP-порт: слушаем ephemeral.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Порт в URI «пользователя» и в синтезе совпадает — кандидат один escl.
+        let device = format!("manual|escl|127.0.0.1|{port}|Office|escl:http://127.0.0.1:{port}/eSCL");
+
+        let backend = ScanimageBackend::new();
+        let opts = crate::options::ScanOptions {
+            resolution: 300,
+            mode: crate::options::ScanMode::Color,
+            source: crate::options::ScanSource::Adf,
+            format: crate::options::PageFormat::A4,
+        };
+        let result = backend.scan(&device, &opts, &out_dir, &|_| {});
+
+        let files = result.expect("WSD-фолбэк должен вернуть страницы");
+        assert_eq!(files.len(), 2, "все страницы со второго варианта URI");
+        let invocations = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.contains("--help"))
+            .count();
+        // Геометрия-ретрай срабатывает на каждом escl-кандидате (ошибка
+        // «Invalid argument» неоднозначна: то ли URI, то ли -l/-t/-x/-y), поэтому
+        // 2 escl-кандидата × 2 попытки + 1 успешный wsd.
+        assert_eq!(invocations, 5, "escl не открылся (2 кандидата × 2), wsd открылся");
+        let _ = std::fs::remove_dir_all(base);
+        drop(listener);
     }
 }
