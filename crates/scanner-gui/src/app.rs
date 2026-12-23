@@ -2073,7 +2073,13 @@ pub fn rebuild_gallery(ctx: &Ctx) {
         spinner.set_halign(gtk::Align::Center);
         spinner.start();
         tile.append(&spinner);
-        let label = gtk::Label::new(Some(&t(lang, "status.scanning")));
+        let label_text = if state.pages.is_empty() {
+            t(lang, "status.scanning")
+        } else {
+            // Ход скана виден и до статуса: сколько страниц уже принято.
+            scanner_core::tf!(lang, "status.scanning.pages", state.pages.len())
+        };
+        let label = gtk::Label::new(Some(&label_text));
         label.add_css_class("page-number");
         tile.append(&label);
         let child = gtk::FlowBoxChild::new();

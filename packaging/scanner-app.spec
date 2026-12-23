@@ -9,7 +9,7 @@
 %global debug_package %{nil}
 
 Name:           scanner-app
-Version:        0.3.10
+Version:        0.3.11
 Release:        1%{?dist}
 Summary:        Document scanner frontend for SANE (NAPS2-like)
 License:        GPL-3.0-or-later
@@ -89,6 +89,14 @@ install -Dm 0644 %{SOURCE2} %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/
 %{_datadir}/icons/hicolor/scalable/apps/%{name}.svg
 
 %changelog
+* Tue Dec 23 2026 Scanner App Team <dev@example.local> - 0.3.11-1
+- Автоподатчик: «сканирует все, но показывает только первую страницу»
+  при чистом завершении пакета — задание продолжается прогонами
+  (--batch-start), пока появляются новые страницы; остановка по
+  «податчик пуст» / неподдержанной опции / лимиту 60 прогонов.
+- PageDone отправляется только по устоявшемуся файлу страницы.
+- Плитка сканирования показывает счётчик принятых страниц.
+
 * Tue Dec 23 2026 Scanner App Team <dev@example.local> - 0.3.10-1
 - Последний рубеж многостраничного скана: если драйвер рвёт пакет на
   КАЖДОМ листе (4 докачки --batch-start дают лишь ~5 страниц), остаток

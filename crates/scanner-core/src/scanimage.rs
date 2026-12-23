@@ -335,6 +335,11 @@ impl ScanimageBackend {
         // уже записанные страницы предзаполнены: PageDone по ним GUI уже
         // получал, повторные события дали бы дубли в документе.
         let mut seen: std::collections::HashSet<PathBuf> = existing.into_iter().collect();
+        // Размеры файлов между опросами: scanimage пишет кадр в файл
+        // несколько секунд, и PageDone по частично записанному TIFF даёт
+        // в GUI сломанный эскиз. Страница считается готовой, когда размер
+        // устоялся между соседними опросами.
+        let mut sizes: std::collections::HashMap<PathBuf, u64> = std::collections::HashMap::new();
 
         // Сердцебиение: раз в BEAT_INTERVAL шлём беззначный прогресс
         // (percent < 0). GUI по нему понимает, что задание живо, и не
@@ -386,8 +391,14 @@ impl ScanimageBackend {
             }
             if use_batch {
                 for f in collect_batch_files(out_dir) {
-                    if seen.insert(f.clone()) {
-                        log::info!("страница {} записана: {}", seen.len(), f.display());
+                    let sz = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+                    let prev = sizes.insert(f.clone(), sz);
+                    if sz > 0 && prev == Some(sz) && seen.insert(f.clone()) {
+                        log::info!(
+                            "страница {} записана: {} ({sz} байт)",
+                            seen.len(),
+                            f.display()
+                        );
                         progress(ScanProgress::PageDone(seen.len() as u32, f));
                     }
                 }
@@ -406,7 +417,12 @@ impl ScanimageBackend {
         if matches!(outcome, Outcome::Done(_)) && use_batch {
             for f in collect_batch_files(out_dir) {
                 if seen.insert(f.clone()) {
-                    log::info!("страница {} записана: {}", seen.len(), f.display());
+                    let sz = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+                    log::info!(
+                        "страница {} записана (финал): {} ({sz} байт)",
+                        seen.len(),
+                        f.display()
+                    );
                     progress(ScanProgress::PageDone(seen.len() as u32, f));
                 }
             }
@@ -919,9 +935,14 @@ impl ScannerBackend for ScanimageBackend {
             |name: &str, env: Option<(PathBuf, String)>, progress: &dyn Fn(ScanProgress)|
          -> Result<Vec<PathBuf>> {
             const MAX_RESUMES: u32 = 4;
+            // «Чистых» прогонов может быть много: устройство «по странице
+            // за прогон» отдаёт стек за N запусков scanimage.
+            const MAX_RUNS: u32 = 60;
             let mut with_geometry = wants_geometry;
             let mut resumes = 0u32;
+            let mut runs = 0u32;
             loop {
+                runs += 1;
                 let written = collect_batch_files(out_dir).len();
                 let start = if use_batch && written > 0 {
                     Some(written as u32 + 1)
@@ -957,11 +978,58 @@ impl ScannerBackend for ScanimageBackend {
                 }
                 match r {
                     Ok(files) => {
+                        // Чистое завершение с новыми страницами НЕ гарантирует,
+                        // что податчик опустел: часть МФУ (Pantum, Ricoh через
+                        // sane-airscan) отдаёт за один запуск scanimage только
+                        // первую страницу стека и выходит с кодом 0 — задание
+                        // из одного прогона оставляло в документе одну страницу
+                        // при полностью просканированном стопе. Продолжаем
+                        // прогонами (--batch-start продолжает нумерацию), пока
+                        // появляются новые страницы; здоровое устройство на
+                        // следующем прогоне сразу отвечает «податчик пуст»
+                        // (одна проверка ~1-3 с).
+                        if use_batch
+                            && files.len() > written
+                            && runs < MAX_RUNS
+                            && !self.cancel.load(Ordering::SeqCst)
+                        {
+                            log::info!(
+                                "пакет завершён (code 0) с новыми страницами: {} из {}; \
+                                 податчик мог не опустеть — продолжаем",
+                                files.len(),
+                                written
+                            );
+                            continue;
+                        }
                         log::info!("пакет завершён: {} страниц", files.len());
                         return Ok(files);
                     }
                     Err(e) => {
                         let now = collect_batch_files(out_dir).len();
+                        // Продолжающий прогон: «податчик пуст» при 0 новых
+                        // страниц — нормальное окончание задания; драйвер
+                        // без --batch-start («unrecognized option») тоже не
+                        // должен терять уже собранные страницы.
+                        if use_batch && written > 0 && now == written {
+                            let msg = e.to_string().to_lowercase();
+                            let feeder_empty = Self::feeder_empty_error(&e.to_string())
+                                || msg.contains("сканер не вернул изображений")
+                                || msg.contains("scanned 0 pages");
+                            let option_rejected = msg.contains("unrecognized option")
+                                || msg.contains("invalid option");
+                            if feeder_empty || option_rejected {
+                                log::info!(
+                                    "продолжение остановлено ({}): страниц {}",
+                                    if feeder_empty {
+                                        "податчик пуст"
+                                    } else {
+                                        "опция не поддержана"
+                                    },
+                                    now
+                                );
+                                return Ok(collect_batch_files(out_dir));
+                            }
+                        }
                         if use_batch
                             && now > written
                             && Self::resume_worthy(&e.to_string())
@@ -2102,7 +2170,22 @@ cnt=0
 if [ -f "$FAKE_COUNT" ]; then cnt=$(cat "$FAKE_COUNT"); fi
 cnt=$((cnt+1))
 echo "$cnt" > "$FAKE_COUNT"
+if [ -n "$FAKE_NO_BATCH_START" ]; then
+  for a in "$@"; do
+    case "$a" in
+      --batch-start=*)
+        echo "scanimage: unrecognized option '--batch-start'" >&2
+        exit 1
+        ;;
+    esac
+  done
+fi
 if [ -n "$FAKE_EMPTY_ON_2ND" ] && [ "$cnt" -ge 2 ]; then
+  echo "scanimage: Document feeder out of documents" >&2
+  exit 1
+fi
+EMPTY_ON="${FAKE_EMPTY_ON:-0}"
+if [ "$EMPTY_ON" -ge 1 ] && [ "$cnt" -ge "$EMPTY_ON" ]; then
   echo "scanimage: Document feeder out of documents" >&2
   exit 1
 fi
@@ -2156,6 +2239,9 @@ exit 0
         set_env("SCANIMAGE_BIN", script.to_string_lossy().as_ref());
         set_env("FAKE_PAGES", &pages.to_string());
         set_env("FAKE_ERR", err);
+        let count = out_dir.parent().unwrap().join("fake-count.txt");
+        let _ = std::fs::remove_file(&count);
+        set_env("FAKE_COUNT", count.to_string_lossy().as_ref());
         let log = out_dir.parent().unwrap().join("invocations.log");
         let _ = std::fs::remove_file(&log);
         set_env("FAKE_LOG", log.to_string_lossy().as_ref());
@@ -2212,12 +2298,16 @@ exit 0
         let script = fake_scanimage(&script_dir);
         let tpl = template(&script_dir);
         set_env("FAKE_TEMPLATE", tpl.to_string_lossy().as_ref());
+        // Здоровое устройство: второй прогон (проверка «податчик пуст»)
+        // отвечает «податчик пуст» без новых страниц — задание завершено.
+        set_env("FAKE_EMPTY_ON", "2");
 
         let (result, events, invocations) = run_batch(&script, &out_dir, 3, "");
         let files = result.expect("скан должен завершиться успехом");
         assert_eq!(files.len(), 3, "все три страницы пакета");
         assert_eq!(events.len(), 3, "PageDone на каждую страницу: {events:?}");
-        assert_eq!(invocations, 1, "повтор не нужен: {invocations}");
+        assert_eq!(invocations, 2, "пакет + проверка податчика: {invocations}");
+        let _ = std::env::remove_var("FAKE_EMPTY_ON");
         let _ = std::fs::remove_dir_all(out_dir.parent().unwrap());
     }
 
@@ -2263,14 +2353,20 @@ exit 0
         set_env("FAKE_TEMPLATE", tpl.to_string_lossy().as_ref());
         set_env("FAKE_COUNT", out_dir.parent().unwrap().join("count").to_string_lossy().as_ref());
         set_env("FAKE_ERR_FIRST", "1");
+        // После успешной докачки следующий прогон отвечает «податчик пуст».
+        set_env("FAKE_EMPTY_ON", "3");
 
         let (result, events, invocations) =
             run_batch(&script, &out_dir, 2, "sane_read: Error during device I/O");
         let files = result.expect("докачка собирает полный пакет");
         assert_eq!(files.len(), 4, "все страницы, включая докачанные: {files:?}");
         assert_eq!(events.len(), 4, "PageDone на каждую страницу, без дублей");
-        assert_eq!(invocations, 2, "одна докачка: {invocations}");
+        assert_eq!(
+            invocations, 3,
+            "пакет + докачка + проверка податчика: {invocations}"
+        );
         let _ = std::env::remove_var("FAKE_ERR_FIRST");
+        let _ = std::env::remove_var("FAKE_EMPTY_ON");
         let _ = std::env::remove_var("FAKE_COUNT");
         let _ = std::fs::remove_dir_all(out_dir.parent().unwrap());
     }
@@ -2386,6 +2482,8 @@ exit 0
         // Первая попытка: 2 полные страницы + обрезанная третья, сбой I/O.
         set_env("FAKE_TRUNCATE_ON", "1");
         set_env("FAKE_ERR_FIRST", "1");
+        // После успешной докачки следующий прогон отвечает «податчик пуст».
+        set_env("FAKE_EMPTY_ON", "3");
 
         let (result, events, invocations) =
             run_batch(&script, &out_dir, 2, "sane_read: Error during device I/O");
@@ -2396,7 +2494,10 @@ exit 0
         // событие пришло снова. GUI дедуплицирует повторный PageDone по пути
         // страницы (см. add_scanned_page), дублей в документе нет.
         assert_eq!(events.len(), 5);
-        assert_eq!(invocations, 2, "одна докачка: {invocations}");
+        assert_eq!(
+            invocations, 3,
+            "пакет + докачка + проверка податчика: {invocations}"
+        );
         // Каждая страница на диске полностью читается (битой не осталось).
         for f in &files {
             let img = image::ImageReader::open(f)
@@ -2410,6 +2511,7 @@ exit 0
         let _ = std::env::remove_var("FAKE_COUNT");
         let _ = std::env::remove_var("FAKE_TRUNCATE_ON");
         let _ = std::env::remove_var("FAKE_ERR_FIRST");
+        let _ = std::env::remove_var("FAKE_EMPTY_ON");
         let _ = std::fs::remove_dir_all(out_dir.parent().unwrap());
     }
 
@@ -2423,6 +2525,8 @@ exit 0
         let script = fake_scanimage(&script_dir);
         let tpl = template(&script_dir);
         set_env("FAKE_TEMPLATE", tpl.to_string_lossy().as_ref());
+        // Второй прогон (проверка податчика) — «податчик пуст» без страниц.
+        set_env("FAKE_EMPTY_ON", "2");
 
         let (result, events, _) = run_batch(
             &script,
@@ -2433,6 +2537,111 @@ exit 0
         let files = result.expect("пакет с ошибкой NO_DOCS в конце — успешный");
         assert_eq!(files.len(), 4);
         assert_eq!(events.len(), 4);
+        let _ = std::env::remove_var("FAKE_EMPTY_ON");
+        let _ = std::fs::remove_dir_all(out_dir.parent().unwrap());
+    }
+
+    /// ГЛАВНЫЙ РЕГРЕССИОННЫЙ ТЕСТ «ПОКАЗЫВАЕТ ТОЛЬКО ПЕРВУЮ СТРАНИЦУ»:
+    /// устройство (Pantum/Ricoh через sane-airscan) за один запуск scanimage
+    /// отдаёт ровно одну страницу и выходит с кодом 0 — податчик при этом
+    /// НЕ опустел. Прежде задание завершалось с одной страницей; теперь
+    /// чистый прогон с новыми страницами продолжается прогонами
+    /// (--batch-start продолжает нумерацию) до «податчик пуст».
+    #[test]
+    fn one_page_per_run_collects_whole_stack() {
+        let _g = SCAN_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (script_dir, out_dir) = fresh_dir("per-run");
+        let script = fake_scanimage(&script_dir);
+        let tpl = template(&script_dir);
+        set_env("FAKE_TEMPLATE", tpl.to_string_lossy().as_ref());
+        set_env("SCANIMAGE_BIN", script.to_string_lossy().as_ref());
+        set_env("FAKE_PAGES", "1");
+        // Прогоны 1-4 отдают по странице, прогон 5 — «податчик пуст».
+        set_env("FAKE_EMPTY_ON", "5");
+        let count = out_dir.parent().unwrap().join("fake-count.txt");
+        let _ = std::fs::remove_file(&count);
+        set_env("FAKE_COUNT", count.to_string_lossy().as_ref());
+        let log = out_dir.parent().unwrap().join("invocations.log");
+        let _ = std::fs::remove_file(&log);
+        set_env("FAKE_LOG", log.to_string_lossy().as_ref());
+
+        let pages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = pages.clone();
+        let backend = ScanimageBackend::new();
+        let opts = crate::options::ScanOptions {
+            resolution: 300,
+            mode: crate::options::ScanMode::Color,
+            source: crate::options::ScanSource::Adf,
+            format: crate::options::PageFormat::A4,
+        };
+        let result = backend.scan("test-device", &opts, &out_dir, &move |p| {
+            if let ScanProgress::PageDone(n, path) = p {
+                sink.lock().unwrap().push((n, path.display().to_string()));
+            }
+        });
+
+        let files = result.expect("стек из четырёх страниц собирается по одной за прогон");
+        assert_eq!(files.len(), 4, "по странице за прогон — весь стек собран");
+        assert_eq!(pages.lock().unwrap().len(), 4, "PageDone на каждую страницу");
+        let nums: Vec<u32> = pages.lock().unwrap().iter().map(|(n, _)| *n).collect();
+        assert_eq!(nums, vec![1, 2, 3, 4], "номера страниц сквозные, без дублей");
+        let invocations = std::fs::read_to_string(
+            out_dir.parent().unwrap().join("invocations.log"),
+        )
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.contains("--help"))
+        .count();
+        assert_eq!(invocations, 5, "4 прогона по странице + проверка податчика");
+        let _ = std::env::remove_var("FAKE_PAGES");
+        let _ = std::env::remove_var("FAKE_EMPTY_ON");
+        let _ = std::env::remove_var("FAKE_COUNT");
+        let _ = std::fs::remove_dir_all(out_dir.parent().unwrap());
+    }
+
+    /// Драйвер не поддерживает --batch-start («unrecognized option» при
+    /// продолжении): страницы первого прогона не теряются, задание
+    /// завершается успехом без ложной ошибки.
+    #[test]
+    fn batch_start_unsupported_returns_first_run_pages() {
+        let _g = SCAN_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (script_dir, out_dir) = fresh_dir("no-batch-start");
+        let script = fake_scanimage(&script_dir);
+        let tpl = template(&script_dir);
+        set_env("FAKE_TEMPLATE", tpl.to_string_lossy().as_ref());
+        set_env("SCANIMAGE_BIN", script.to_string_lossy().as_ref());
+        set_env("FAKE_PAGES", "2");
+        set_env("FAKE_NO_BATCH_START", "1");
+        let count = out_dir.parent().unwrap().join("fake-count.txt");
+        let _ = std::fs::remove_file(&count);
+        set_env("FAKE_COUNT", count.to_string_lossy().as_ref());
+        let log = out_dir.parent().unwrap().join("invocations.log");
+        let _ = std::fs::remove_file(&log);
+        set_env("FAKE_LOG", log.to_string_lossy().as_ref());
+
+        let backend = ScanimageBackend::new();
+        let opts = crate::options::ScanOptions {
+            resolution: 300,
+            mode: crate::options::ScanMode::Color,
+            source: crate::options::ScanSource::Adf,
+            format: crate::options::PageFormat::A4,
+        };
+        let result = backend.scan("test-device", &opts, &out_dir, &|_| {});
+
+        let files = result
+            .expect("страницы первого прогона не должны теряться из-за --batch-start");
+        assert_eq!(files.len(), 2);
+        let invocations = std::fs::read_to_string(
+            out_dir.parent().unwrap().join("invocations.log"),
+        )
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.contains("--help"))
+        .count();
+        assert_eq!(invocations, 2, "первый прогон + неудачная попытка продолжения");
+        let _ = std::env::remove_var("FAKE_PAGES");
+        let _ = std::env::remove_var("FAKE_NO_BATCH_START");
+        let _ = std::env::remove_var("FAKE_COUNT");
         let _ = std::fs::remove_dir_all(out_dir.parent().unwrap());
     }
 
@@ -2486,8 +2695,24 @@ case "$uri" in
     exit 1
     ;;
 esac
-i=1
-while [ "$i" -le "$FAKE_PAGES" ]; do
+# WSD-кандидат: первый прогон пишет страницы, последующие отвечают
+# «податчик пуст» (проверка податчика после чистого прогона).
+wsdrun=$(cat "$FAKE_WSD_STATE" 2>/dev/null || echo 0)
+wsdrun=$((wsdrun+1))
+echo "$wsdrun" > "$FAKE_WSD_STATE"
+if [ "$wsdrun" -ge 2 ]; then
+  echo "scanimage: Document feeder out of documents" >&2
+  exit 1
+fi
+start=1
+for a in "$@"; do
+  case "$a" in
+    --batch-start=*) start="${a#--batch-start=}" ;;
+  esac
+done
+i=$start
+end=$((start + FAKE_PAGES - 1))
+while [ "$i" -le "$end" ]; do
   cp "$FAKE_TEMPLATE" "$(printf 'page-%04d.tiff' "$i")"
   i=$((i+1))
 done
@@ -2504,6 +2729,9 @@ exit 0
         let log = base.join("invocations.log");
         let _ = std::fs::remove_file(&log);
         set_env("FAKE_LOG", log.to_string_lossy().as_ref());
+        let wsds = base.join("fake-wsd-state.txt");
+        let _ = std::fs::remove_file(&wsds);
+        set_env("FAKE_WSD_STATE", wsds.to_string_lossy().as_ref());
 
         // resolve_manual_endpoint требует живой TCP-порт: слушаем ephemeral.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2529,8 +2757,8 @@ exit 0
             .count();
         // Геометрия-ретрай срабатывает на каждом escl-кандидате (ошибка
         // «Invalid argument» неоднозначна: то ли URI, то ли -l/-t/-x/-y), поэтому
-        // 2 escl-кандидата × 2 попытки + 1 успешный wsd.
-        assert_eq!(invocations, 5, "escl не открылся (2 кандидата × 2), wsd открылся");
+        // 2 escl-кандидата × 2 попытки + 2 wsd (пакет + проверка податчика).
+        assert_eq!(invocations, 6, "escl не открылся (2 кандидата × 2), wsd открылся (2)");
         let _ = std::fs::remove_dir_all(base);
         drop(listener);
     }
