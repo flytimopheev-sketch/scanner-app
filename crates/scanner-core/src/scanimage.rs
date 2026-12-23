@@ -181,6 +181,46 @@ impl ScanimageBackend {
             .any(|m| text.contains(m))
     }
 
+    /// Похоже ли на «в податчике кончились документы» — нормальное
+    /// окончание многостраничного задания, а не сбой. Формулировки у
+    /// драйверов разные («Out of documents», «no documents loaded»,
+    /// «Document feeder empty», «out of paper»), набор маркеров широкий.
+    fn feeder_empty_error(text: &str) -> bool {
+        let lower = text.to_lowercase();
+        [
+            "out of documents",
+            "out of document",
+            "no documents",
+            "no document",
+            "document feeder empty",
+            "feeder empty",
+            "out of paper",
+            "adf empty",
+        ]
+        .iter()
+        .any(|m| lower.contains(m))
+    }
+
+    /// Удалить последнюю страницу каталога, если она не читается целиком:
+    /// драйвер, оборвавший пакет посреди кадра, оставляет частично записанный
+    /// файл — без проверки он попадает и в документ, и в счёт страниц при
+    /// докачке (--batch-start начнёт СЛЕДУЮЩУЮ страницу, битая останется).
+    /// Битый файл удаляется, докачка переписывает его заново.
+    fn drop_truncated_tail(out_dir: &Path) {
+        let Some(last) = collect_batch_files(out_dir).pop() else {
+            return;
+        };
+        let ok = image::ImageReader::open(&last)
+            .ok()
+            .and_then(|r| r.with_guessed_format().ok())
+            .and_then(|r| r.decode().ok())
+            .is_some();
+        if !ok {
+            log::warn!("последняя страница {} не читается (обрыв посреди кадра) — удаляю, докачка перепишет", last.display());
+            let _ = std::fs::remove_file(&last);
+        }
+    }
+
     /// Выполнить подготовленную команду scanimage и собрать страницы.
     /// `keep_existing` — докачка: существующие page-*.tiff сохраняются,
     /// счётчик PageDone продолжается с них.
@@ -422,11 +462,7 @@ impl ScanimageBackend {
                 // страниц, хотя всё отсканировано.
                 if use_batch {
                     let files = collect_batch_files(out_dir);
-                    let lower = stderr_text.to_lowercase();
-                    let feeder_empty = lower.contains("out of documents")
-                        || lower.contains("no documents")
-                        || lower.contains("feeder empty")
-                        || lower.contains("out of paper");
+                    let feeder_empty = Self::feeder_empty_error(&stderr_text);
                     if !files.is_empty() && feeder_empty {
                         log::info!(
                             "податчик опустел после {} страниц — завершаем пакет как успешный",
@@ -445,6 +481,198 @@ impl ScanimageBackend {
             }
         };
         result
+    }
+
+    /// Последний рубеж постраничного добора: scanimage на КАЖДЫЙ лист
+    /// отдельным запуском (новая SANE-сессия), пока податчик не опустеет.
+    ///
+    /// Докачка `--batch-start` (см. run_attempt) ограничена MAX_RESUMES:
+    /// если драйвер рвёт пакет на КАЖДОМ листе (типично для части МФУ
+    /// sane-airscan/eSCL — Ricoh, Pantum), 4 докачки дают лишь ~5 страниц
+    /// из всего стопа. По отдельности каждый лист сканируется нормально,
+    /// поэтому добираем остаток одиночными запусками.
+    ///
+    /// Возвращает (сколько страниц добавлено, ошибка останова). Ошибка
+    /// «податчик пуст» и успешный запуск без кадра считаются нормальным
+    /// окончанием (None). Каждая страница сопровождается PageStarted →
+    /// PageDone, поэтому GUI показывает ход задания по листам.
+    fn scan_pages_one_by_one(
+        &self,
+        args: Vec<String>,
+        out_dir: &Path,
+        start_page: u32,
+        manual_env: Option<(PathBuf, String)>,
+        progress: &dyn Fn(ScanProgress),
+    ) -> (u32, Option<ScannerError>) {
+        // Защита от бесконечного цикла на «вечно голодном» драйвере.
+        const MAX_FALLBACK_PAGES: u32 = 200;
+
+        let mut added: u32 = 0;
+        let mut page = start_page;
+        loop {
+            if page > MAX_FALLBACK_PAGES {
+                return (
+                    added,
+                    Some(ScannerError::Other(format!(
+                        "достигнут предел постраничного добора ({MAX_FALLBACK_PAGES} страниц)"
+                    ))),
+                );
+            }
+            if self.cancel.load(Ordering::SeqCst) {
+                return (added, Some(ScannerError::Cancelled));
+            }
+
+            progress(ScanProgress::PageStarted(page));
+            log::info!("постраничный добор: страница {page} (одиночный запуск scanimage)");
+
+            let out_file = out_dir.join(format!("page-{page:04}.tiff"));
+            let mut cmd = Command::new(Self::bin());
+            cmd.args(&args)
+                .current_dir(out_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if let Some((cfg_dir, _)) = &manual_env {
+                cmd.env("SANE_CONFIG_DIR", cfg_dir);
+            }
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => return (added, Some(ScannerError::Spawn(e.to_string()))),
+            };
+            let stdout = child.stdout.take().expect("stdout piped");
+            let stderr = child.stderr.take().expect("stderr piped");
+            *self.child.lock().unwrap() = Some(child);
+
+            // Кадр уходит в stdout — пишем прямо в файл страницы.
+            let writer_out = out_file.clone();
+            let writer = std::thread::spawn(move || {
+                use std::io::{Read as _, Write as _};
+                let mut total = 0usize;
+                if let Ok(mut file) = std::fs::File::create(&writer_out) {
+                    let mut buf = [0u8; 64 * 1024];
+                    let mut reader = BufReader::new(stdout);
+                    loop {
+                        match reader.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(k) => {
+                                if file.write_all(&buf[..k]).is_err() {
+                                    break;
+                                }
+                                total += k;
+                            }
+                        }
+                    }
+                }
+                total
+            });
+            let se = std::thread::spawn(move || {
+                let mut s = String::new();
+                for line in BufReader::new(stderr).lines().map_while(|l| l.ok()) {
+                    s.push_str(&line);
+                    s.push('\n');
+                }
+                s
+            });
+
+            // Ожидание с отменой/таймаутом/сердцебиением — как в execute_scan.
+            let cancel = self.cancel.clone();
+            enum Wait {
+                Done(bool),
+                Cancelled,
+                Timeout,
+            }
+            const BEAT: Duration = Duration::from_secs(10);
+            let deadline = Instant::now() + SCAN_TIMEOUT;
+            let mut last_beat = Instant::now();
+            let outcome;
+            loop {
+                {
+                    let mut guard = self.child.lock().unwrap();
+                    let Some(c) = guard.as_mut() else {
+                        outcome = Wait::Cancelled;
+                        break;
+                    };
+                    match c.try_wait() {
+                        Ok(Some(st)) => {
+                            let _ = c.wait();
+                            outcome = Wait::Done(st.success());
+                            break;
+                        }
+                        Ok(None) => {
+                            if cancel.load(Ordering::SeqCst) {
+                                let _ = c.kill();
+                                let _ = c.wait();
+                                outcome = Wait::Cancelled;
+                                break;
+                            }
+                            if Instant::now() > deadline {
+                                log::warn!(
+                                    "постраничный добор: scanimage не завершился за {} минут",
+                                    SCAN_TIMEOUT.as_secs() / 60
+                                );
+                                let _ = c.kill();
+                                let _ = c.wait();
+                                outcome = Wait::Timeout;
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = se.join();
+                            return (added, Some(ScannerError::Io(e)));
+                        }
+                    }
+                }
+                if last_beat.elapsed() >= BEAT {
+                    last_beat = Instant::now();
+                    progress(ScanProgress::PageProgress(0, -1.0));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+
+            let total = writer.join().unwrap_or(0);
+            let stderr_text = se.join().unwrap_or_default();
+            *self.child.lock().unwrap() = None;
+
+            // Битый или пустой кадр не оставляем: пустой/недописанный файл
+            // попал бы в документ как «страница» (Failed.files собирает все
+            // page-*.tiff каталога).
+            if !(matches!(outcome, Wait::Done(true)) && total > 0) {
+                let _ = std::fs::remove_file(&out_file);
+            }
+
+            match outcome {
+                Wait::Cancelled => return (added, Some(ScannerError::Cancelled)),
+                Wait::Timeout => return (added, Some(ScannerError::Timeout)),
+                Wait::Done(true) => {
+                    if total > 0 {
+                        progress(ScanProgress::PageDone(page, out_file));
+                        added += 1;
+                        page += 1;
+                        continue;
+                    }
+                    // Успешный запуск без изображения: страниц больше нет.
+                    return (added, None);
+                }
+                Wait::Done(false) => {
+                    if self.cancel.load(Ordering::SeqCst) {
+                        return (added, Some(ScannerError::Cancelled));
+                    }
+                    if Self::feeder_empty_error(&stderr_text) {
+                        // Податчик опустел — нормальный конец многостраничного
+                        // задания (в пакетном режиме scanimage заканчивает так же).
+                        return (added, None);
+                    }
+                    let msg = stderr_text
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("scanimage завершился с ошибкой")
+                        .to_string();
+                    log::warn!("постраничный добор: запуск страницы {page} не удался: {msg}");
+                    return (added, Some(ScannerError::Sane(msg)));
+                }
+            }
+        }
     }
 }
 
@@ -492,7 +720,7 @@ impl ScannerBackend for ScanimageBackend {
             let uris = manual_uris(&proto, &ip, &port, uri.as_deref());
             let candidates = manual_configs(&alias, &uris)?;
             let mut last_err: Option<ScannerError> = None;
-            for (cfg_dir, sane_name) in &candidates {
+            for (uri, (cfg_dir, sane_name)) in uris.iter().zip(&candidates) {
                 let args = vec![
                     "--help".to_string(),
                     "-d".to_string(),
@@ -515,6 +743,7 @@ impl ScannerBackend for ScanimageBackend {
                 // Пустой stdout с ненулевым кодом = устройство недоступно —
                 // пробуем следующий вариант URI.
                 if !stdout.trim().is_empty() || code == Some(0) {
+                    remember_good_uri(&proto, &ip, uri);
                     return Ok(parse_capabilities(&stdout));
                 }
                 let tail = stderr
@@ -591,12 +820,15 @@ impl ScannerBackend for ScanimageBackend {
         // синтезированный URI не открывается — готовим список кандидатов
         // (пользовательский → airscan-discover → синтез eSCL → WSD) и
         // перебираем, пока какой-нибудь не откроется.
-        let manual: Option<Vec<(PathBuf, String)>> =
+        // Вместе с конфигами несём (proto, ip, uris): рабочий URI запоминаем
+        // в кэше, чтобы следующее задание не перебирало кандидатов заново.
+        let manual: Option<(Vec<(PathBuf, String)>, String, String, Vec<String>)> =
             if let Some((proto, ip, port, alias, uri)) = parse_manual(device) {
                 let (ip, port) = resolve_manual_endpoint(&ip, &port, &proto)?;
                 let uris = manual_uris(&proto, &ip, &port, uri.as_deref());
                 log::info!("кандидаты URI ручного устройства: {uris:?}");
-                Some(manual_configs(&alias, &uris)?)
+                let configs = manual_configs(&alias, &uris)?;
+                Some((configs, proto, ip, uris))
             } else {
                 None
             };
@@ -732,17 +964,56 @@ impl ScannerBackend for ScanimageBackend {
                         let now = collect_batch_files(out_dir).len();
                         if use_batch
                             && now > written
-                            && resumes < MAX_RESUMES
                             && Self::resume_worthy(&e.to_string())
                         {
-                            resumes += 1;
-                            log::warn!(
-                                "сбой середины пакета ({e}); записано {now} страниц — \
-                                 докачиваем с страницы {}",
-                                now + 1
+                            // Обрыв посреди кадра оставляет частично записанный
+                            // файл: без проверки он попал бы в документ битым
+                            // и сдвинул нумерацию докачки. Битую «хвостовую»
+                            // страницу удаляем — докачка перепишет её заново.
+                            Self::drop_truncated_tail(out_dir);
+                            let tail = collect_batch_files(out_dir).len();
+                            if resumes < MAX_RESUMES {
+                                resumes += 1;
+                                log::warn!(
+                                    "сбой середины пакета ({e}); записано {tail} страниц — \
+                                     докачиваем с страницы {}",
+                                    tail + 1
+                                );
+                                std::thread::sleep(Duration::from_millis(500));
+                                continue;
+                            }
+                            // Последний рубеж: лимит докачек исчерпан (драйвер
+                            // рвёт пакет на каждом листе) — добираем остаток
+                            // одиночными запусками scanimage до «податчик пуст».
+                            let single_args: Vec<String> =
+                                build_args(name, with_geometry, None)
+                                    .into_iter()
+                                    .filter(|a| !a.starts_with("--batch"))
+                                    .collect();
+                            let (added, stop) = self.scan_pages_one_by_one(
+                                single_args,
+                                out_dir,
+                                (tail + 1) as u32,
+                                env.clone(),
+                                progress,
                             );
-                            std::thread::sleep(Duration::from_millis(500));
-                            continue;
+                            if added > 0 {
+                                if let Some(s) = &stop {
+                                    if !matches!(s, ScannerError::Cancelled) {
+                                        log::warn!(
+                                            "постраничный добор остановился: {s} (собрано {added})"
+                                        );
+                                    }
+                                }
+                                let files = collect_batch_files(out_dir);
+                                if !files.is_empty() {
+                                    log::info!(
+                                        "постраничный добор собрал весь стоп: {} страниц",
+                                        files.len()
+                                    );
+                                    return Ok(files);
+                                }
+                            }
                         }
                         return Err(e);
                     }
@@ -755,13 +1026,18 @@ impl ScannerBackend for ScanimageBackend {
             None => {
                 result = Some(run_attempt(device, None, progress));
             }
-            Some(candidates) => {
+            Some((candidates, proto, ip, uris)) => {
                 let n = candidates.len();
                 for (i, (cfg, name)) in candidates.iter().enumerate() {
                     log::info!("кандидат URI {}/{}: {}", i + 1, n, name);
                     let r = run_attempt(name, Some((cfg.clone(), name.clone())), progress);
                     match r {
                         Ok(files) => {
+                            // URI открылся и отсканировал страницы — запоминаем
+                            // в кэше: следующее задание начнёт с него.
+                            if let Some(uri) = uris.get(i) {
+                                remember_good_uri(proto, ip, uri);
+                            }
                             result = Some(Ok(files));
                             break;
                         }
@@ -1277,11 +1553,44 @@ pub fn normalize_airscan_uri(u: &str, proto: &str) -> String {
     }
 }
 
+/// Кэш «рабочего URI» ручного устройства: проба возможностей и скан по
+/// очереди пробуют кандидатов (каждая неудачная проба до 30 с), и без кэша
+/// один и тот же плохой URI перебирался бы дважды за задание — до первой
+/// страницы уходила минута с пустым прогрессом. Запоминаем URI, который
+/// реально открылся, и ставим его первым в списке кандидатов.
+fn good_uri_cache() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, (Instant, String)>,
+> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<String, (Instant, String)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn remember_good_uri(proto: &str, ip: &str, uri: &str) {
+    let key = format!("{proto}|{ip}");
+    if let Ok(mut cache) = good_uri_cache().lock() {
+        cache.insert(key, (Instant::now(), uri.to_string()));
+    }
+}
+
+fn preferred_good_uri(proto: &str, ip: &str) -> Option<String> {
+    let key = format!("{proto}|{ip}");
+    let cache = good_uri_cache().lock().ok()?;
+    let (at, uri) = cache.get(&key)?;
+    if at.elapsed() < Duration::from_secs(600) {
+        Some(uri.clone())
+    } else {
+        None
+    }
+}
+
 /// Кандидаты URI ручного устройства в порядке приоритета:
-/// 1) пользовательский (из проверки подключения / вставленный из airscan-discover);
-/// 2) найденный airscan-discover (нестандартный порт/путь eSCL Ricoh/Pantum);
-/// 3) синтез «escl:http://ip:порт»;
-/// 4) синтез «wsd:http://ip:5357» — МФУ, у которых сканирование только в WSD.
+/// 1) рабочий из кэша (открылся в прошлой пробе — не перебираем заново);
+/// 2) пользовательский (из проверки подключения / вставленный из airscan-discover);
+/// 3) найденный airscan-discover (нестандартный порт/путь eSCL Ricoh/Pantum);
+/// 4) синтез «escl:http://ip:порт»;
+/// 5) синтез «wsd:http://ip:5357» — МФУ, у которых сканирование только в WSD.
 /// Перебор чинит сценарий «добавился по IP, проверку прошёл (отвечает
 /// веб-интерфейс), но скан не идёт»: один угаданный URI открывался не всегда.
 pub fn manual_uris(
@@ -1297,6 +1606,9 @@ pub fn manual_uris(
             uris.push(u);
         }
     };
+    if let Some(good) = preferred_good_uri(proto, ip) {
+        push(good, &mut uris);
+    }
     if let Some(u) = user_uri {
         push(normalize_airscan_uri(u, proto), &mut uris);
     }
@@ -1705,6 +2017,25 @@ mod tests {
         assert_eq!(uris[0], "escl:http://10.0.0.9:9090/eSCL");
     }
 
+    /// Кэш рабочего URI: URI, который открылся в прошлой пробе (например,
+    /// WSD у МФУ, чей eSCL не отвечает), ставится первым — задание не тратит
+    /// до 30 с на повторную пробу заведомо мёртвого кандидата.
+    #[test]
+    fn good_uri_cache_orders_cached_uri_first() {
+        // Свой ip, чтобы не пересекаться с другими тестами (кэш глобальный).
+        let ip = "10.0.0.77";
+        remember_good_uri("escl", ip, "wsd:http://10.0.0.77:5357");
+        let uris = manual_uris("escl", ip, "8080", Some("escl:http://10.0.0.77:8080"));
+        assert_eq!(
+            uris[0], "wsd:http://10.0.0.77:5357",
+            "рабочий URI из кэша — первым"
+        );
+        assert_eq!(uris[1], "escl:http://10.0.0.77:8080", "пользовательский — вторым");
+        // Синтез eSCL совпадает с пользовательским, а WSD — с кэшированным:
+        // дедуп схлопывает список до двух кандидатов.
+        assert_eq!(uris.len(), 2);
+    }
+
     /// open_rejected: ошибки открытия устройства, но не ошибки сканирования.
     #[test]
     fn open_rejected_matches_open_errors_only() {
@@ -1753,6 +2084,20 @@ for a in "$@"; do
     --batch-start=*) start="${a#--batch-start=}" ;;
   esac
 done
+# Одиночный кадр (постраничный добор, без --batch): $FAKE_SINGLE первых
+# запусков дают кадр в stdout, дальше — ошибка $FAKE_SINGLE_ERR.
+# Счётчик отдельно ($FAKE_SINGLE_COUNT), чтобы не ломать счёт пакетов.
+if ! echo "$@" | grep -q -- "--batch"; then
+  n=$(cat "$FAKE_SINGLE_COUNT" 2>/dev/null || echo 0)
+  n=$((n+1))
+  echo "$n" > "$FAKE_SINGLE_COUNT"
+  if [ "$n" -le "${FAKE_SINGLE:-0}" ]; then
+    cat "$FAKE_TEMPLATE"
+    exit 0
+  fi
+  echo "scanimage: ${FAKE_SINGLE_ERR:-}" >&2
+  exit 1
+fi
 cnt=0
 if [ -f "$FAKE_COUNT" ]; then cnt=$(cat "$FAKE_COUNT"); fi
 cnt=$((cnt+1))
@@ -1767,6 +2112,11 @@ while [ "$i" -le "$end" ]; do
   cp "$FAKE_TEMPLATE" "$(printf 'page-%04d.tiff' "$i")"
   i=$((i+1))
 done
+# Обрыв посреди кадра: следующая страница записана НЕ целиком (эмуляция
+# убитого посреди страницы пакета) — только если $FAKE_TRUNCATE_ON >= cnt.
+if [ -n "$FAKE_TRUNCATE_ON" ] && [ "$cnt" -le "$FAKE_TRUNCATE_ON" ]; then
+  head -c 40 "$FAKE_TEMPLATE" > "$(printf 'page-%04d.tiff' "$((end + 1))")"
+fi
 if [ -n "$FAKE_ERR" ]; then
   if [ -z "$FAKE_ERR_FIRST" ] || [ "$cnt" -le 1 ]; then
     echo "scanimage: $FAKE_ERR" >&2
@@ -1943,9 +2293,123 @@ exit 0
             run_batch(&script, &out_dir, 1, "sane_read: Invalid argument");
         assert!(result.is_err(), "пакет, который вечно падает, не маскируем успехом");
         assert_eq!(events.len(), 5, "каждая записанная страница дошла как PageDone");
-        assert_eq!(invocations, 5, "исходная попытка + 4 докачки: {invocations}");
+        assert_eq!(
+            invocations, 6,
+            "исходная попытка + 4 докачки + 1 безуспешный одиночный добор: {invocations}"
+        );
         assert!(out_dir.join("page-0001.tiff").exists(), "страницы сохранены");
+        assert!(
+            !out_dir.join("page-0006.tiff").exists(),
+            "пустой кадр одиночного добора удалён"
+        );
         let _ = std::env::remove_var("FAKE_COUNT");
+        let _ = std::fs::remove_dir_all(out_dir.parent().unwrap());
+    }
+
+    /// ПОСЛЕДНИЙ РУБЕЖЬ ПОСТРАНИЧНОГО ДОБОРА: драйвер рвёт пакет на КАЖДОМ
+    /// листе (1 страница за попытку), лимит докачек (MAX_RESUMES=4) исчерпан
+    /// после 5 страниц — остаток стопа добирается одиночными запусками
+    /// scanimage до «податчик пуст».
+    #[test]
+    fn resume_cap_then_per_page_fallback_completes_stack() {
+        let _g = SCAN_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (script_dir, out_dir) = fresh_dir("fallback-stack");
+        let script = fake_scanimage(&script_dir);
+        let tpl = template(&script_dir);
+        set_env("FAKE_TEMPLATE", tpl.to_string_lossy().as_ref());
+        set_env(
+            "FAKE_COUNT",
+            out_dir
+                .parent()
+                .unwrap()
+                .join("count")
+                .to_string_lossy()
+                .as_ref(),
+        );
+        let count = out_dir.parent().unwrap().join("single-count");
+        let _ = std::fs::remove_file(&count);
+        set_env("FAKE_SINGLE_COUNT", count.to_string_lossy().as_ref());
+        // Одиночный режим: 3 страницы, затем «податчик пуст».
+        set_env("FAKE_SINGLE", "3");
+        set_env(
+            "FAKE_SINGLE_ERR",
+            "sane_read: Document feeder out of documents",
+        );
+
+        // Каждая пакетная попытка пишет 1 страницу и падает «Error during
+        // device I/O»: 1 исходная + 4 докачки = 5 страниц, дальше добор
+        // одиночными запусками даёт ещё 3 → всего 8.
+        let (result, events, invocations) = run_batch(
+            &script,
+            &out_dir,
+            1,
+            "sane_read: Error during device I/O",
+        );
+        let files = result.expect("постраничный добор должен собрать весь стоп");
+        assert_eq!(
+            files.len(),
+            8,
+            "5 страниц пакета/докачки + 3 из одиночных запусков"
+        );
+        assert_eq!(events.len(), 8, "PageDone по каждой странице");
+        assert!(out_dir.join("page-0006.tiff").exists(), "страница добора 6");
+        assert!(out_dir.join("page-0008.tiff").exists(), "страница добора 8");
+        // 5 пакетных попыток + 4 одиночных (3 удачных + 1 «податчик пуст»).
+        assert_eq!(invocations, 9, "5 пакетов + 4 одиночных: {invocations}");
+
+        let _ = std::env::remove_var("FAKE_COUNT");
+        let _ = std::env::remove_var("FAKE_SINGLE_COUNT");
+        let _ = std::env::remove_var("FAKE_SINGLE");
+        let _ = std::env::remove_var("FAKE_SINGLE_ERR");
+        let _ = std::fs::remove_dir_all(out_dir.parent().unwrap());
+    }
+
+    /// Обрыв посреди кадра оставляет частично записанную страницу: она не
+    /// должна ни попасть в документ, ни сдвинуть нумерацию докачки.
+    /// Битая «хвостовая» страница удаляется, докачка переписывает её заново.
+    #[test]
+    fn truncated_tail_is_dropped_and_rewritten() {
+        let _g = SCAN_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (script_dir, out_dir) = fresh_dir("truncated-tail");
+        let script = fake_scanimage(&script_dir);
+        let tpl = template(&script_dir);
+        set_env("FAKE_TEMPLATE", tpl.to_string_lossy().as_ref());
+        set_env(
+            "FAKE_COUNT",
+            out_dir
+                .parent()
+                .unwrap()
+                .join("count")
+                .to_string_lossy()
+                .as_ref(),
+        );
+        // Первая попытка: 2 полные страницы + обрезанная третья, сбой I/O.
+        set_env("FAKE_TRUNCATE_ON", "1");
+        set_env("FAKE_ERR_FIRST", "1");
+
+        let (result, events, invocations) =
+            run_batch(&script, &out_dir, 2, "sane_read: Error during device I/O");
+        let files = result.expect("докачка переписывает битую страницу и завершает пакет");
+        assert_eq!(files.len(), 4, "2 страницы первой попытки + 2 докачки");
+        // Событий PageDone 5, а не 4: битая страница успела эмитить PageDone
+        // в первой попытке (файл уже существовал), после удаления и переписи
+        // событие пришло снова. GUI дедуплицирует повторный PageDone по пути
+        // страницы (см. add_scanned_page), дублей в документе нет.
+        assert_eq!(events.len(), 5);
+        assert_eq!(invocations, 2, "одна докачка: {invocations}");
+        // Каждая страница на диске полностью читается (битой не осталось).
+        for f in &files {
+            let img = image::ImageReader::open(f)
+                .unwrap()
+                .with_guessed_format()
+                .unwrap()
+                .decode();
+            assert!(img.is_ok(), "страница {} должна читаться целиком", f.display());
+        }
+
+        let _ = std::env::remove_var("FAKE_COUNT");
+        let _ = std::env::remove_var("FAKE_TRUNCATE_ON");
+        let _ = std::env::remove_var("FAKE_ERR_FIRST");
         let _ = std::fs::remove_dir_all(out_dir.parent().unwrap());
     }
 

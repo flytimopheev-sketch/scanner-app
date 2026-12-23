@@ -3562,6 +3562,14 @@ fn reconcile_finished_pages(ctx: &Ctx, files: &[PathBuf]) {
 fn add_scanned_page(ctx: &Ctx, page: u32, path: PathBuf) {
     let idx = {
         let mut st = ctx.state.borrow_mut();
+        // Дедуп по пути файла: каталог задания у каждого скана свой, поэтому
+        // одинаковый путь означает ту же страницу, а не новый лист. Повторный
+        // PageDone по одному пути приходит, когда докачка переписывает битую
+        // страницу (PageDone по ней GUI уже получал до обрыва кадра).
+        if st.pages.iter().any(|p| p.source == path) {
+            log::info!("страница {page} уже в документе ({path:?}) — повторный PageDone пропущен");
+            return;
+        }
         st.pages.push(PageItem {
             source: path.clone(),
             edit: Default::default(),

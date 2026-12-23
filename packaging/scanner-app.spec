@@ -9,7 +9,7 @@
 %global debug_package %{nil}
 
 Name:           scanner-app
-Version:        0.3.9
+Version:        0.3.10
 Release:        1%{?dist}
 Summary:        Document scanner frontend for SANE (NAPS2-like)
 License:        GPL-3.0-or-later
@@ -89,6 +89,22 @@ install -Dm 0644 %{SOURCE2} %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/
 %{_datadir}/icons/hicolor/scalable/apps/%{name}.svg
 
 %changelog
+* Tue Dec 23 2026 Scanner App Team <dev@example.local> - 0.3.10-1
+- Последний рубеж многостраничного скана: если драйвер рвёт пакет на
+  КАЖДОМ листе (4 докачки --batch-start дают лишь ~5 страниц), остаток
+  стопа добирается одиночными запусками scanimage (новая SANE-сессия на
+  каждый лист) до «податчик пуст», до 200 страниц
+- Битая «хвостовая» страница (обрыв драйвера посреди кадра) больше не
+  попадает в документ и не сдвигает нумерацию докачки: неполностью
+  читающийся файл удаляется, докачка переписывает его заново; повторный
+  PageDone по переписанной странице дедуплицируется в интерфейсе
+- Рабочий URI устройства по IP запоминается на 10 минут: скан и проба
+  возможностей не перебирают кандидатов заново — раньше одна и та же
+  неудачная проба (до 30 с) выполнялась дважды за задание, до первой
+  страницы уходила минута с пустым прогрессом
+- Маркеры «податчик пуст» расширены (out of document, no document,
+  document feeder empty, adf empty)
+
 * Mon Dec 22 2026 Scanner App Team <dev@example.local> - 0.3.9-1
 - Сбой в середине пакета больше не отрезает остаток стопа: часть МФУ
   (sane-airscan на Ricoh/Pantum) обрывала пакет «Error during device I/O»
